@@ -114,6 +114,8 @@ pub struct CommandExecutor {
     pub dry_run: bool,
     pub shared_state: Option<Arc<SharedAppState>>,
     pub interactive_mode: bool,
+    /// Command ID currently being executed (forwarded to overlay so streaming `begin`/`delta`/`ready` deduplicate).
+    pub active_command_id: Option<String>,
 }
 
 unsafe impl Send for CommandExecutor {}
@@ -165,6 +167,7 @@ impl CommandExecutor {
                 .unwrap_or(false),
             shared_state: None,
             interactive_mode: false,
+            active_command_id: None,
         }
     }
 
@@ -754,8 +757,20 @@ impl CommandExecutor {
                 ExecOutcome::ok(format!("sleep({}ms, credit={}ms)", rem, credit))
             }
             "wait" => {
-                let req_ms = if let Some(ts) = cmd.get("timestamp").and_then(|v| v.as_i64()) {
-                    (ts - now_ntp_ms()).clamp(0, 4000) as u64
+                let req_ms = if let Some(ts_i) = cmd.get("timestamp").and_then(|v| v.as_i64()) {
+                    if ts_i <= 0 {
+                        0
+                    } else if ts_i > 1_000_000_000 {
+                        (ts_i - now_ntp_ms()).clamp(0, 4000) as u64
+                    } else {
+                        0
+                    }
+                } else if let Some(ts_f) = cmd.get("timestamp").and_then(|v| v.as_f64()) {
+                    if ts_f <= 0.0 || !ts_f.is_finite() {
+                        0
+                    } else {
+                        ((ts_f * 1000.0).round() as i64 - now_ntp_ms()).clamp(0, 4000) as u64
+                    }
                 } else {
                     read_i32_any(cmd, &["ms", "duration_ms"])
                         .unwrap_or(120)
@@ -1071,7 +1086,7 @@ impl CommandExecutor {
                     output: out,
                 }
             }
-            "annotations.clear" => {
+            "annotations.clear" | "clear" => {
                 if !self.dry_run {
                     ui::overlay::overlay().clear_annotations();
                 }
@@ -1087,22 +1102,44 @@ impl CommandExecutor {
             "ink" | "label" | "box" | "rect" | "line" | "platter" | "circle" | "arc"
             | "polyline" | "fill" => {
                 let tool = cmd.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                if !self.dry_run {
-                    let _ = ui::overlay::overlay().apply_command(
+                let overlay_res = if !self.dry_run {
+                    ui::overlay::overlay().apply_command(
                         cmd,
-                        None,
+                        self.active_command_id.as_deref(),
                         self.frame_w,
                         self.frame_h,
                         self.screen_origin_x,
                         self.screen_origin_y,
                         self.screen_w,
                         self.screen_h,
-                    );
-                }
+                    )
+                } else {
+                    None
+                };
                 if tool == "eraser" || tool == "erase" {
+                    let empty_pts = cmd
+                        .get("points")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true);
+                    let ui_note = if empty_pts {
+                        Some(String::new())
+                    } else {
+                        overlay_res
+                    };
                     return ExecOutcome {
                         status: "succeeded",
                         summary: "ink(eraser)".to_string(),
+                        finish: false,
+                        ui_note,
+                        code: None,
+                        output: None,
+                    };
+                }
+                if tool == "clear" {
+                    return ExecOutcome {
+                        status: "succeeded",
+                        summary: "ink(clear)".to_string(),
                         finish: false,
                         ui_note: Some(String::new()),
                         code: None,

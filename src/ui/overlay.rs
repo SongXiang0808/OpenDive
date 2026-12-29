@@ -1,19 +1,23 @@
 //! Full-screen transparent click-through visual annotation, RasterInk, CUA cursor & Confirm Target Ring overlay.
 //!
-//! Aligns with official `Skydive.exe` (`DesktopControl/DrawingHostWindows.swift`, `DrawingScene.swift`,
-//! `RasterInkViewWindows.swift`, `ClickPausePillWindows`):
-//! - Renders `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`
-//! - Renders `ink` (`pen..pen7` polylines, `bg` backdrop veil, `text1` live-streaming screen captions, `eraser`)
-//! - Renders `annotations.clear`
-//! - Renders active high-risk `confirm` target pulsing reticle + radial countdown ring at `(X, Y)`
-//! - Renders soft expanding click-ripples & rotated custom CUA cursor (`angle`)
-//! - Automatically hides itself when scene is empty (0% CPU idle overhead!)
+//! Aligned with official `Skydive.exe` (`DrawingHostWindows`, `RasterInkViewWindows`, `ClickPausePillWindows`)
+//! and verified Skydive wire semantics:
+//! - `bg on [COLOR]` / `bg off`: controls per-label background fill on subsequent `text1` labels (no full-screen flash)
+//! - `bg move` / `bg down [COLOR] [WIDTH]` / `bg up`: draws soft highlighter strokes underneath foreground ink & labels
+//! - `text1`: groups consecutive stacked lines into unified Skydive-style rounded cards with word wrapping & auto-contrast
+//! - `pen..pen7`: smooth anti-aliased polylines (including single-point dots)
+//! - `eraser [WIDTH] X,Y ...`: spatial path erasure (erases only intersected labels/shapes and splits intersected strokes);
+//!   full wipe is reserved for `clear` / `annotations.clear` (or an empty-points eraser)
+//! - `selection X,Y ...` + `copy` / `cut` / `paste [X,Y]`: lasso selection & clipboard transform for ink primitives
+//! - `angle`: rotated CUA pointer cue when non-zero
+//! - `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`, click ripples & confirm target reticle
 
 use crate::platform::win32;
 use crate::ui::render::{
-    blend_gdi_text_alpha, blend_over, create_ui_font, draw_arc_aa, draw_circle_aa, draw_glass_pill,
-    draw_ring_aa, draw_segment_aa_alpha, draw_stroke_pill_only, parse_skydive_color,
-    present_layered_argb,
+    blend_gdi_text_alpha, create_ui_font, draw_arc_aa, draw_circle_aa, draw_colored_shadow_pill,
+    draw_glass_pill, draw_ring_aa, draw_segment_aa_alpha, draw_stroke_pill_only,
+    measure_text_width, measure_wrapped_text_height, parse_skydive_color, present_layered_argb,
+    sd_segment,
 };
 use serde_json::{json, Value};
 use std::ptr;
@@ -37,6 +41,12 @@ pub fn is_overlay_hwnd(hwnd: win32::HWND) -> bool {
 
 #[derive(Clone, Debug)]
 pub enum DrawPrimitive {
+    BgPolyline {
+        id: Option<String>,
+        points: Vec<(f32, f32)>,
+        stroke: (u8, u8, u8, f32),
+        width: f32,
+    },
     Rect {
         id: Option<String>,
         x1: f32,
@@ -90,13 +100,15 @@ pub enum DrawPrimitive {
         color: (u8, u8, u8, f32),
         size: f32,
         emphasized: bool,
+        bg: Option<(u8, u8, u8, f32)>,
     },
 }
 
 impl DrawPrimitive {
     fn id(&self) -> Option<&str> {
         match self {
-            Self::Rect { id, .. }
+            Self::BgPolyline { id, .. }
+            | Self::Rect { id, .. }
             | Self::Circle { id, .. }
             | Self::Arc { id, .. }
             | Self::Polyline { id, .. }
@@ -107,12 +119,172 @@ impl DrawPrimitive {
 
     fn kind_name(&self) -> &'static str {
         match self {
+            Self::BgPolyline { .. } => "bg_polyline",
             Self::Rect { .. } => "rect",
             Self::Circle { .. } => "circle",
             Self::Arc { .. } => "arc",
             Self::Polyline { .. } => "polyline",
             Self::Platter { .. } => "platter",
             Self::Label { .. } => "label",
+        }
+    }
+
+    fn bounds(&self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::BgPolyline { points, width, .. } | Self::Polyline { points, width, .. } => {
+                let mut x0 = f32::INFINITY;
+                let mut y0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                let mut y1 = f32::NEG_INFINITY;
+                for &(px, py) in points {
+                    x0 = x0.min(px);
+                    y0 = y0.min(py);
+                    x1 = x1.max(px);
+                    y1 = y1.max(py);
+                }
+                let pad = (*width * 0.5).max(2.0);
+                (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+            }
+            Self::Rect { x1, y1, x2, y2, .. } | Self::Platter { x1, y1, x2, y2, .. } => {
+                (x1.min(*x2), y1.min(*y2), x1.max(*x2), y1.max(*y2))
+            }
+            Self::Circle { cx, cy, r, .. } | Self::Arc { cx, cy, r, .. } => {
+                (cx - r, cy - r, cx + r, cy + r)
+            }
+            Self::Label {
+                x, y, text, size, ..
+            } => {
+                // Fast approximate hit-box for spatial eraser and lasso selection
+                let est_chars = text.chars().count().max(2) as f32;
+                let est_w = (est_chars * size * 0.68 + size * 1.4).clamp(64.0, 960.0);
+                let est_h = (size * 1.65).max(28.0);
+                (
+                    x - est_w * 0.5,
+                    y - est_h * 0.5,
+                    x + est_w * 0.5,
+                    y + est_h * 0.5,
+                )
+            }
+        }
+    }
+
+    fn translated(&self, dx: f32, dy: f32) -> Self {
+        match self {
+            Self::BgPolyline {
+                points,
+                stroke,
+                width,
+                ..
+            } => Self::BgPolyline {
+                id: None,
+                points: points.iter().map(|&(x, y)| (x + dx, y + dy)).collect(),
+                stroke: *stroke,
+                width: *width,
+            },
+            Self::Polyline {
+                points,
+                stroke,
+                width,
+                ..
+            } => Self::Polyline {
+                id: None,
+                points: points.iter().map(|&(x, y)| (x + dx, y + dy)).collect(),
+                stroke: *stroke,
+                width: *width,
+            },
+            Self::Rect {
+                x1,
+                y1,
+                x2,
+                y2,
+                fill,
+                stroke,
+                width,
+                radius,
+                ..
+            } => Self::Rect {
+                id: None,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                x2: x2 + dx,
+                y2: y2 + dy,
+                fill: *fill,
+                stroke: *stroke,
+                width: *width,
+                radius: *radius,
+            },
+            Self::Platter {
+                x1,
+                y1,
+                x2,
+                y2,
+                tint,
+                radius,
+                ..
+            } => Self::Platter {
+                id: None,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                x2: x2 + dx,
+                y2: y2 + dy,
+                tint: *tint,
+                radius: *radius,
+            },
+            Self::Circle {
+                cx,
+                cy,
+                r,
+                fill,
+                stroke,
+                width,
+                ..
+            } => Self::Circle {
+                id: None,
+                cx: cx + dx,
+                cy: cy + dy,
+                r: *r,
+                fill: *fill,
+                stroke: *stroke,
+                width: *width,
+            },
+            Self::Arc {
+                cx,
+                cy,
+                r,
+                start_deg,
+                end_deg,
+                stroke,
+                width,
+                ..
+            } => Self::Arc {
+                id: None,
+                cx: cx + dx,
+                cy: cy + dy,
+                r: *r,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+                stroke: *stroke,
+                width: *width,
+            },
+            Self::Label {
+                x,
+                y,
+                text,
+                color,
+                size,
+                emphasized,
+                bg,
+                ..
+            } => Self::Label {
+                id: None,
+                x: x + dx,
+                y: y + dy,
+                text: text.clone(),
+                color: *color,
+                size: *size,
+                emphasized: *emphasized,
+                bg: *bg,
+            },
         }
     }
 }
@@ -140,7 +312,15 @@ struct OverlayScene {
     enabled: bool,
     in_capture: bool,
     show_cua_effects: bool,
-    bg_tint: Option<(u8, u8, u8, f32)>,
+    /// Active `bg on [COLOR]` label background color applied to subsequent `text1` labels.
+    label_bg: Option<(u8, u8, u8, f32)>,
+    /// Active `bg move/down/up` background highlighter pen cursor and pressed style.
+    bg_pen_pos: Option<(f32, f32)>,
+    bg_pen_down: Option<((u8, u8, u8, f32), f32)>,
+    /// Brief visual lasso outline for `selection`.
+    selection_poly: Option<(Vec<(f32, f32)>, Instant)>,
+    selected_indices: Vec<usize>,
+    clipboard: (Vec<DrawPrimitive>, (f32, f32)),
     primitives: Vec<DrawPrimitive>,
     confirm_ring: Option<ConfirmTargetRing>,
     ripples: Vec<ClickRipple>,
@@ -150,15 +330,32 @@ struct OverlayScene {
 }
 
 impl OverlayScene {
-    fn is_empty(&self) -> bool {
-        self.bg_tint.is_none()
-            && self.primitives.is_empty()
-            && self.confirm_ring.is_none()
-            && self.ripples.is_empty()
+    fn has_active_selection_visual(&self) -> bool {
+        self.selection_poly
+            .as_ref()
+            .is_some_and(|(_, ts)| ts.elapsed() < Duration::from_millis(1600))
+    }
+
+    fn has_rotated_cursor(&self) -> bool {
+        self.show_cua_effects
+            && self.cursor_angle_deg.abs() > 0.5
             && self
                 .cursor_pos
-                .map(|(_, _, t)| t.elapsed() > Duration::from_secs(3))
-                .unwrap_or(true)
+                .is_some_and(|(_, _, t)| t.elapsed() < Duration::from_secs(3))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.primitives.is_empty()
+            && self.confirm_ring.is_none()
+            && self.ripples.is_empty()
+            && !self.has_active_selection_visual()
+            && !self.has_rotated_cursor()
+    }
+
+    fn has_labels(&self) -> bool {
+        self.primitives
+            .iter()
+            .any(|p| matches!(p, DrawPrimitive::Label { .. }))
     }
 
     fn upsert(&mut self, item: DrawPrimitive) {
@@ -169,11 +366,119 @@ impl OverlayScene {
                 return;
             }
         }
+        // Guard against duplicate ready-without-id after preview-with-id at the same spot
+        if item.id().is_none() {
+            if let DrawPrimitive::Label { x, y, text, .. } = &item {
+                if let Some(pos) = self.primitives.iter().rposition(|p| match p {
+                    DrawPrimitive::Label {
+                        x: px,
+                        y: py,
+                        text: pt,
+                        ..
+                    } => (*px - *x).abs() < 4.0 && (*py - *y).abs() < 4.0 && pt == text,
+                    _ => false,
+                }) {
+                    self.primitives[pos] = item;
+                    self.revision = self.revision.wrapping_add(1);
+                    return;
+                }
+            }
+        }
         self.primitives.push(item);
         if self.primitives.len() > 256 {
             self.primitives.remove(0);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Spatial path erasure: removes only labels/shapes touched by the eraser polyline,
+    /// and splits touched `Polyline`/`BgPolyline` strokes into remaining non-erased segments.
+    fn erase_along(&mut self, eraser_pts: &[(f32, f32)], radius: f32) -> bool {
+        if eraser_pts.is_empty() {
+            return false;
+        }
+        let mut next = Vec::with_capacity(self.primitives.len());
+        let mut changed = false;
+
+        for prim in self.primitives.drain(..) {
+            match prim {
+                DrawPrimitive::BgPolyline {
+                    id,
+                    points,
+                    stroke,
+                    width,
+                } => {
+                    let threshold = radius + width * 0.5;
+                    let pieces = split_polyline_outside_eraser(&points, eraser_pts, threshold);
+                    if pieces.len() == 1 && pieces[0].len() == points.len() {
+                        next.push(DrawPrimitive::BgPolyline {
+                            id,
+                            points,
+                            stroke,
+                            width,
+                        });
+                    } else {
+                        changed = true;
+                        for seg in pieces {
+                            next.push(DrawPrimitive::BgPolyline {
+                                id: None,
+                                points: seg,
+                                stroke,
+                                width,
+                            });
+                        }
+                    }
+                }
+                DrawPrimitive::Polyline {
+                    id,
+                    points,
+                    stroke,
+                    width,
+                } => {
+                    let threshold = radius + width * 0.5;
+                    let pieces = split_polyline_outside_eraser(&points, eraser_pts, threshold);
+                    if pieces.len() == 1 && pieces[0].len() == points.len() {
+                        next.push(DrawPrimitive::Polyline {
+                            id,
+                            points,
+                            stroke,
+                            width,
+                        });
+                    } else {
+                        changed = true;
+                        for seg in pieces {
+                            next.push(DrawPrimitive::Polyline {
+                                id: None,
+                                points: seg,
+                                stroke,
+                                width,
+                            });
+                        }
+                    }
+                }
+                other => {
+                    let (x0, y0, x1, y1) = other.bounds();
+                    if polyline_intersects_rect(
+                        eraser_pts,
+                        x0 - radius,
+                        y0 - radius,
+                        x1 + radius,
+                        y1 + radius,
+                    ) {
+                        changed = true;
+                    } else {
+                        next.push(other);
+                    }
+                }
+            }
+        }
+
+        self.primitives = next;
+        if changed {
+            self.selected_indices.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 }
 
@@ -250,10 +555,7 @@ impl OverlayController {
         }
     }
 
-    pub fn set_confirm_ring(
-        self: &Arc<Self>,
-        ring: Option<ConfirmTargetRing>,
-    ) {
+    pub fn set_confirm_ring(self: &Arc<Self>, ring: Option<ConfirmTargetRing>) {
         if ring.is_some() {
             self.ensure_started();
         }
@@ -265,7 +567,11 @@ impl OverlayController {
 
     pub fn clear_annotations(&self) {
         if let Ok(mut s) = self.scene.lock() {
-            s.bg_tint = None;
+            s.label_bg = None;
+            s.bg_pen_pos = None;
+            s.bg_pen_down = None;
+            s.selection_poly = None;
+            s.selected_indices.clear();
             s.primitives.clear();
             s.revision = s.revision.wrapping_add(1);
         }
@@ -287,7 +593,7 @@ impl OverlayController {
                 "enabled": s.enabled,
                 "in_capture": s.in_capture,
                 "count": s.primitives.len(),
-                "has_bg_tint": s.bg_tint.is_some(),
+                "has_label_bg": s.label_bg.is_some(),
                 "has_confirm_ring": s.confirm_ring.is_some(),
                 "cursor_angle_deg": s.cursor_angle_deg,
                 "items": items,
@@ -310,6 +616,34 @@ impl OverlayController {
         screen_w: i32,
         screen_h: i32,
     ) -> Option<String> {
+        let should_start = self.scene.lock().map(|s| s.enabled).unwrap_or(false);
+        if should_start {
+            self.ensure_started();
+        }
+        self.apply_command_to_scene(
+            cmd,
+            command_id,
+            frame_w,
+            frame_h,
+            screen_ox,
+            screen_oy,
+            screen_w,
+            screen_h,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_command_to_scene(
+        &self,
+        cmd: &Value,
+        command_id: Option<&str>,
+        frame_w: i32,
+        frame_h: i32,
+        screen_ox: i32,
+        screen_oy: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<String> {
         let raw_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let ctype = raw_type.strip_prefix("computer.").unwrap_or(raw_type);
 
@@ -321,7 +655,7 @@ impl OverlayController {
         };
         let scale_r = screen_w.max(1) as f32 / frame_w.max(1) as f32;
 
-        if ctype == "annotations.clear" {
+        if ctype == "annotations.clear" || ctype == "clear" {
             self.clear_annotations();
             return Some(String::new());
         }
@@ -331,7 +665,6 @@ impl OverlayController {
                 return None;
             }
         }
-        self.ensure_started();
 
         let id = cmd
             .get("id")
@@ -344,14 +677,198 @@ impl OverlayController {
         match ctype {
             "ink" => {
                 let tool = cmd.get("tool").and_then(|v| v.as_str()).unwrap_or("pen");
-                if tool == "eraser" || tool == "erase" {
+                let gesture = cmd
+                    .get("gesture")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+
+                if tool == "clear" {
                     self.clear_annotations();
                     return Some(String::new());
                 }
+                if tool == "angle" {
+                    let deg = read_num(cmd, &["angle", "degrees", "value"]).unwrap_or(0.0);
+                    self.set_cursor_angle(deg);
+                    return None;
+                }
+                if tool == "eraser" || tool == "erase" {
+                    let pts: Vec<(f32, f32)> = parse_points_array(cmd.get("points"))
+                        .into_iter()
+                        .map(|(x, y)| (sx(x), sy(y)))
+                        .collect();
+                    if pts.is_empty() {
+                        self.clear_annotations();
+                        return Some(String::new());
+                    }
+                    let radius = cmd
+                        .get("size")
+                        .or_else(|| cmd.get("width"))
+                        .and_then(|v| v.as_f64())
+                        .map(|n| n as f32 * scale_r * 0.5)
+                        .unwrap_or(28.0 * scale_r)
+                        .clamp(16.0, 260.0);
+                    if let Ok(mut s) = self.scene.lock() {
+                        s.erase_along(&pts, radius);
+                        if !s.has_labels() {
+                            return Some(String::new());
+                        }
+                    }
+                    return None;
+                }
                 if tool == "bg" {
-                    // Official model wraps `text1` captions in `bg on` / `bg off` toggles;
-                    // `Label` already draws its own frosted pill backdrop, so skipping the
-                    // full-screen veil avoids flashing the entire monitor on every annotation.
+                    let pts: Vec<(f32, f32)> = parse_points_array(cmd.get("points"))
+                        .into_iter()
+                        .map(|(x, y)| (sx(x), sy(y)))
+                        .collect();
+                    if let Ok(mut s) = self.scene.lock() {
+                        match gesture.as_str() {
+                            "off" => {
+                                s.label_bg = None;
+                                s.bg_pen_down = None;
+                            }
+                            "on" | "" => {
+                                // Official Skydive `bg on [COLOR]` sets the background pill color
+                                // for subsequent `text1` captions — never a full-screen dim curtain.
+                                let col = parse_skydive_color(
+                                    cmd.get("color").and_then(|v| v.as_str()),
+                                    (18, 22, 30, 0.90),
+                                );
+                                s.label_bg =
+                                    Some((col.0, col.1, col.2, col.3.clamp(0.78, 0.95)));
+                            }
+                            "down" => {
+                                let col = parse_skydive_color(
+                                    cmd.get("color").and_then(|v| v.as_str()),
+                                    (250, 204, 21, 0.40),
+                                );
+                                let width = cmd
+                                    .get("size")
+                                    .or_else(|| cmd.get("width"))
+                                    .and_then(|v| v.as_f64())
+                                    .map(|n| n as f32 * scale_r)
+                                    .unwrap_or(26.0 * scale_r)
+                                    .clamp(6.0, 140.0);
+                                let hl_col = (col.0, col.1, col.2, col.3.min(0.42));
+                                s.bg_pen_down = Some((hl_col, width));
+                                if !pts.is_empty() {
+                                    let mut stroke_pts = Vec::with_capacity(pts.len() + 1);
+                                    if let Some(prev) = s.bg_pen_pos {
+                                        stroke_pts.push(prev);
+                                    }
+                                    stroke_pts.extend(pts.iter().copied());
+                                    s.bg_pen_pos = pts.last().copied();
+                                    s.upsert(DrawPrimitive::BgPolyline {
+                                        id,
+                                        points: stroke_pts,
+                                        stroke: hl_col,
+                                        width,
+                                    });
+                                } else if let Some(pos) = s.bg_pen_pos {
+                                    s.upsert(DrawPrimitive::BgPolyline {
+                                        id,
+                                        points: vec![pos, (pos.0 + 0.5, pos.1)],
+                                        stroke: hl_col,
+                                        width,
+                                    });
+                                }
+                            }
+                            "move" => {
+                                if !pts.is_empty() {
+                                    if let Some((hl_col, width)) = s.bg_pen_down {
+                                        let mut stroke_pts = Vec::with_capacity(pts.len() + 1);
+                                        if let Some(prev) = s.bg_pen_pos {
+                                            stroke_pts.push(prev);
+                                        }
+                                        stroke_pts.extend(pts.iter().copied());
+                                        if stroke_pts.len() >= 2 {
+                                            s.upsert(DrawPrimitive::BgPolyline {
+                                                id,
+                                                points: stroke_pts,
+                                                stroke: hl_col,
+                                                width,
+                                            });
+                                        }
+                                    }
+                                    s.bg_pen_pos = pts.last().copied();
+                                }
+                            }
+                            "up" => {
+                                s.bg_pen_down = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
+                if tool == "selection" {
+                    let pts: Vec<(f32, f32)> = parse_points_array(cmd.get("points"))
+                        .into_iter()
+                        .map(|(x, y)| (sx(x), sy(y)))
+                        .collect();
+                    if let Ok(mut s) = self.scene.lock() {
+                        match gesture.as_str() {
+                            "copy" => {
+                                let picked: Vec<DrawPrimitive> = s
+                                    .selected_indices
+                                    .iter()
+                                    .filter_map(|&idx| s.primitives.get(idx).cloned())
+                                    .collect();
+                                if !picked.is_empty() {
+                                    let anchor = primitives_centroid(&picked);
+                                    s.clipboard = (picked, anchor);
+                                }
+                            }
+                            "cut" => {
+                                let picked: Vec<DrawPrimitive> = s
+                                    .selected_indices
+                                    .iter()
+                                    .filter_map(|&idx| s.primitives.get(idx).cloned())
+                                    .collect();
+                                if !picked.is_empty() {
+                                    let anchor = primitives_centroid(&picked);
+                                    s.clipboard = (picked, anchor);
+                                    let sel = s.selected_indices.clone();
+                                    let mut idx = 0usize;
+                                    s.primitives.retain(|_| {
+                                        let keep = !sel.contains(&idx);
+                                        idx += 1;
+                                        keep
+                                    });
+                                    s.selected_indices.clear();
+                                    s.selection_poly = None;
+                                    s.revision = s.revision.wrapping_add(1);
+                                }
+                            }
+                            "paste" => {
+                                let (items, (cx, cy)) = s.clipboard.clone();
+                                if !items.is_empty() {
+                                    let (tx, ty) =
+                                        pts.first().copied().unwrap_or((cx + 28.0, cy + 28.0));
+                                    let (dx, dy) = (tx - cx, ty - cy);
+                                    for item in items {
+                                        s.upsert(item.translated(dx, dy));
+                                    }
+                                }
+                            }
+                            _ => {
+                                if pts.len() >= 2 {
+                                    let (rx0, ry0, rx1, ry1) = points_bbox(&pts);
+                                    let mut chosen = Vec::new();
+                                    for (i, prim) in s.primitives.iter().enumerate() {
+                                        let (px0, py0, px1, py1) = prim.bounds();
+                                        if px0 <= rx1 && px1 >= rx0 && py0 <= ry1 && py1 >= ry0 {
+                                            chosen.push(i);
+                                        }
+                                    }
+                                    s.selected_indices = chosen;
+                                    s.selection_poly = Some((pts, Instant::now()));
+                                    s.revision = s.revision.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
                     return None;
                 }
                 if tool == "text1" {
@@ -362,34 +879,40 @@ impl OverlayController {
                         .trim()
                         .to_string();
                     let pts = parse_points_array(cmd.get("points"));
-                    let (px, py) = pts.first().copied().unwrap_or((frame_w as f32 * 0.5, frame_h as f32 * 0.82));
+                    let (px, py) = pts
+                        .first()
+                        .copied()
+                        .unwrap_or((frame_w as f32 * 0.5, frame_h as f32 * 0.82));
                     let col = parse_skydive_color(
                         cmd.get("color").and_then(|v| v.as_str()),
                         (250, 252, 255, 0.96),
                     );
-                    let size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+                    let raw_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+                    let scaled_size = (raw_size * scale_r * 0.78).clamp(16.0, 50.0);
                     if !txt.is_empty() {
                         note_out = Some(txt.clone());
                         if let Ok(mut s) = self.scene.lock() {
+                            let active_bg = s.label_bg;
                             s.upsert(DrawPrimitive::Label {
                                 id,
                                 x: sx(px),
                                 y: sy(py),
                                 text: txt,
                                 color: col,
-                                size: (size * scale_r).clamp(14.0, 56.0),
-                                emphasized: true,
+                                size: scaled_size,
+                                emphasized: false,
+                                bg: active_bg,
                             });
                         }
                     }
                     return note_out;
                 }
-                // pen..pen7 freehand strokes
+                // pen..pen7 freehand strokes (supports single-point dots as well as polylines)
                 let pts: Vec<(f32, f32)> = parse_points_array(cmd.get("points"))
                     .into_iter()
                     .map(|(x, y)| (sx(x), sy(y)))
                     .collect();
-                if pts.len() >= 2 {
+                if !pts.is_empty() {
                     let col = parse_skydive_color(
                         cmd.get("color").and_then(|v| v.as_str()),
                         (56, 189, 248, 0.92),
@@ -410,12 +933,17 @@ impl OverlayController {
                         .map(|n| n as f32)
                         .unwrap_or(base_w)
                         * scale_r;
+                    let stroke_pts = if pts.len() == 1 {
+                        vec![pts[0], (pts[0].0 + 0.5, pts[0].1)]
+                    } else {
+                        pts
+                    };
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Polyline {
                             id,
-                            points: pts,
+                            points: stroke_pts,
                             stroke: col,
-                            width: width.clamp(1.5, 36.0),
+                            width: width.clamp(1.5, 40.0),
                         });
                     }
                 }
@@ -429,7 +957,12 @@ impl OverlayController {
                     let fill_opt = if ctype == "fill" || cmd.get("fill").is_some() {
                         let f = parse_skydive_color(
                             cmd.get("fill").and_then(|v| v.as_str()),
-                            (col.0, col.1, col.2, if ctype == "fill" { 0.34 } else { 0.22 }),
+                            (
+                                col.0,
+                                col.1,
+                                col.2,
+                                if ctype == "fill" { 0.34 } else { 0.22 },
+                            ),
                         );
                         Some(f)
                     } else {
@@ -443,8 +976,10 @@ impl OverlayController {
                     } else {
                         None
                     };
-                    let width = cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
-                    let radius = cmd.get("radius").and_then(|v| v.as_f64()).unwrap_or(6.0) as f32 * scale_r;
+                    let width =
+                        cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
+                    let radius =
+                        cmd.get("radius").and_then(|v| v.as_f64()).unwrap_or(6.0) as f32 * scale_r;
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Rect {
                             id,
@@ -468,7 +1003,8 @@ impl OverlayController {
                             .and_then(|v| v.as_str()),
                         (24, 30, 42, 0.82),
                     );
-                    let radius = cmd.get("radius").and_then(|v| v.as_f64()).unwrap_or(14.0) as f32 * scale_r;
+                    let radius = cmd.get("radius").and_then(|v| v.as_f64()).unwrap_or(14.0) as f32
+                        * scale_r;
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Platter {
                             id,
@@ -499,7 +1035,8 @@ impl OverlayController {
                         cmd.get("stroke").and_then(|v| v.as_str()),
                         col,
                     ));
-                    let width = cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
+                    let width =
+                        cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Circle {
                             id,
@@ -526,7 +1063,8 @@ impl OverlayController {
                             .and_then(|v| v.as_str()),
                         (56, 189, 248, 0.92),
                     );
-                    let width = cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
+                    let width =
+                        cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Arc {
                             id,
@@ -553,7 +1091,8 @@ impl OverlayController {
                         pts = vec![(x1, y1), (x2, y2)];
                     }
                 }
-                let mapped: Vec<(f32, f32)> = pts.into_iter().map(|(x, y)| (sx(x), sy(y))).collect();
+                let mapped: Vec<(f32, f32)> =
+                    pts.into_iter().map(|(x, y)| (sx(x), sy(y))).collect();
                 if mapped.len() >= 2 {
                     let stroke = parse_skydive_color(
                         cmd.get("stroke")
@@ -561,7 +1100,8 @@ impl OverlayController {
                             .and_then(|v| v.as_str()),
                         (56, 189, 248, 0.92),
                     );
-                    let width = cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
+                    let width =
+                        cmd.get("width").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32 * scale_r;
                     if let Ok(mut s) = self.scene.lock() {
                         s.upsert(DrawPrimitive::Polyline {
                             id,
@@ -588,17 +1128,22 @@ impl OverlayController {
                         cmd.get("color").and_then(|v| v.as_str()),
                         (250, 252, 255, 0.96),
                     );
-                    let size = read_num(cmd, &["size"]).unwrap_or(18.0) * scale_r;
-                    let emphasized = cmd.get("emphasized").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let size = read_num(cmd, &["size"]).unwrap_or(18.0) * scale_r * 0.78;
+                    let emphasized = cmd
+                        .get("emphasized")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if let Ok(mut s) = self.scene.lock() {
+                        let active_bg = s.label_bg;
                         s.upsert(DrawPrimitive::Label {
                             id,
                             x: sx(x),
                             y: sy(y),
                             text: txt,
                             color,
-                            size: size.clamp(13.0, 56.0),
+                            size: size.clamp(15.0, 50.0),
                             emphasized,
+                            bg: active_bg,
                         });
                     }
                 }
@@ -607,6 +1152,193 @@ impl OverlayController {
         }
 
         note_out
+    }
+}
+
+fn points_bbox(pts: &[(f32, f32)]) -> (f32, f32, f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    (x0, y0, x1, y1)
+}
+
+fn primitives_centroid(prims: &[DrawPrimitive]) -> (f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for p in prims {
+        let (a, b, c, d) = p.bounds();
+        x0 = x0.min(a);
+        y0 = y0.min(b);
+        x1 = x1.max(c);
+        y1 = y1.max(d);
+    }
+    if x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite() {
+        ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn point_to_polyline_dist(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    if poly.is_empty() {
+        return f32::INFINITY;
+    }
+    if poly.len() == 1 {
+        let dx = px - poly[0].0;
+        let dy = py - poly[0].1;
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let mut best = f32::INFINITY;
+    for seg in poly.windows(2) {
+        let d = sd_segment(px, py, seg[0].0, seg[0].1, seg[1].0, seg[1].1);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn polyline_intersects_rect(poly: &[(f32, f32)], x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    if poly.is_empty() {
+        return false;
+    }
+    let contains = |x: f32, y: f32| x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    if poly.iter().any(|&(x, y)| contains(x, y)) {
+        return true;
+    }
+    for seg in poly.windows(2) {
+        let (ax, ay) = seg[0];
+        let (bx, by) = seg[1];
+        // Sample along the segment and check closest-point projection to rect corners/center
+        let steps = (((bx - ax).hypot(by - ay) / 20.0).ceil() as usize).clamp(2, 64);
+        for k in 0..=steps {
+            let t = k as f32 / steps as f32;
+            let px = ax + (bx - ax) * t;
+            let py = ay + (by - ay) * t;
+            if contains(px, py) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_polyline_outside_eraser(
+    points: &[(f32, f32)],
+    eraser: &[(f32, f32)],
+    threshold: f32,
+) -> Vec<Vec<(f32, f32)>> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    for &(px, py) in points {
+        let hit = point_to_polyline_dist(px, py, eraser) <= threshold;
+        if hit {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        } else {
+            cur.push((px, py));
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct LabelCardItem<'a> {
+    x: f32,
+    y: f32,
+    text: &'a str,
+    color: (u8, u8, u8, f32),
+    size: f32,
+    emphasized: bool,
+    bg: Option<(u8, u8, u8, f32)>,
+}
+
+/// Groups consecutive stacked `Label` primitives into unified Skydive-style multi-line rounded cards.
+fn group_labels_into_cards<'a>(labels: &[LabelCardItem<'a>]) -> Vec<Vec<LabelCardItem<'a>>> {
+    let mut cards: Vec<Vec<LabelCardItem<'a>>> = Vec::new();
+    for item in labels {
+        let can_merge = cards.last().and_then(|c| c.last()).is_some_and(|prev| {
+            let size_ok = (prev.size - item.size).abs() <= prev.size.max(1.0) * 0.28;
+            let bg_ok = prev.bg == item.bg;
+            let line_h = (prev.size * 1.36).max(20.0);
+            let dy = item.y - prev.y;
+            let y_ok = dy > 2.0 && dy <= line_h * 2.5;
+            let x_ok = (item.x - prev.x).abs() <= (prev.size * 10.0).max(220.0);
+            size_ok && bg_ok && y_ok && x_ok
+        });
+        if can_merge {
+            cards.last_mut().unwrap().push(item.clone());
+        } else {
+            cards.push(vec![item.clone()]);
+        }
+    }
+    cards
+}
+
+fn auto_card_backdrop(
+    text_color: (u8, u8, u8, f32),
+    explicit_bg: Option<(u8, u8, u8, f32)>,
+) -> ((u8, u8, u8), (u8, u8, u8), f32, (u8, u8, u8), Option<(u8, u8, u8)>) {
+    if let Some((r, g, b, a)) = explicit_bg {
+        let luma = 0.2126 * (r as f32 / 255.0)
+            + 0.7152 * (g as f32 / 255.0)
+            + 0.0722 * (b as f32 / 255.0);
+        let bot = (
+            r.saturating_sub(8),
+            g.saturating_sub(8),
+            b.saturating_sub(8),
+        );
+        let border = if luma > 0.6 {
+            (196, 206, 222)
+        } else {
+            (72, 84, 106)
+        };
+        let spec = if luma > 0.6 {
+            Some((255, 255, 255))
+        } else {
+            Some((170, 198, 232))
+        };
+        return ((r, g, b), bot, a.clamp(0.84, 0.95), border, spec);
+    }
+    let luma = 0.2126 * (text_color.0 as f32 / 255.0).powf(2.2)
+        + 0.7152 * (text_color.1 as f32 / 255.0).powf(2.2)
+        + 0.0722 * (text_color.2 as f32 / 255.0).powf(2.2);
+    if luma < 0.20 {
+        // Dark text -> crisp porcelain light card
+        (
+            (251, 252, 255),
+            (242, 245, 250),
+            0.94,
+            (204, 214, 228),
+            Some((255, 255, 255)),
+        )
+    } else {
+        // Light/colored text -> sleek Skydive dark translucent card
+        (
+            (20, 24, 33),
+            (13, 16, 23),
+            0.90,
+            (66, 78, 100),
+            Some((170, 198, 234)),
+        )
     }
 }
 
@@ -755,13 +1487,24 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
 
             let snapshot = {
                 let mut s = ctrl.scene.lock().unwrap();
-                s.ripples.retain(|r| r.started.elapsed() < Duration::from_millis(320));
+                s.ripples
+                    .retain(|r| r.started.elapsed() < Duration::from_millis(320));
                 if let Some((_, _, ts)) = s.cursor_pos {
                     if ts.elapsed() > Duration::from_secs(3) {
                         s.cursor_pos = None;
+                        s.revision = s.revision.wrapping_add(1);
                     }
                 }
-                let animating = !s.ripples.is_empty() || s.confirm_ring.is_some();
+                if s.selection_poly
+                    .as_ref()
+                    .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_millis(1600))
+                {
+                    s.selection_poly = None;
+                    s.revision = s.revision.wrapping_add(1);
+                }
+                let animating = !s.ripples.is_empty()
+                    || s.confirm_ring.is_some()
+                    || s.has_active_selection_visual();
                 let empty = !s.enabled || s.is_empty();
                 let need_draw = !empty && (animating || s.revision != last_rev);
                 let in_cap = s.in_capture;
@@ -771,17 +1514,24 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         empty,
                         in_cap,
                         rev,
-                        s.bg_tint,
                         s.primitives.clone(),
+                        s.selection_poly.clone(),
+                        if s.has_rotated_cursor() {
+                            s.cursor_pos.map(|(x, y, _)| (x, y, s.cursor_angle_deg))
+                        } else {
+                            None
+                        },
                         s.confirm_ring.clone(),
                         s.ripples.clone(),
                     ))
                 } else {
-                    Some((empty, in_cap, rev, None, Vec::new(), None, Vec::new()))
+                    Some((empty, in_cap, rev, Vec::new(), None, None, None, Vec::new()))
                 }
             };
 
-            if let Some((empty, in_cap, rev, bg, prims, ring, ripples)) = snapshot {
+            if let Some((empty, in_cap, rev, prims, sel_poly, rot_cursor, ring, ripples)) =
+                snapshot
+            {
                 if in_cap != last_affinity {
                     last_affinity = in_cap;
                     let aff = if in_cap {
@@ -803,7 +1553,12 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                     continue;
                 }
 
-                if !prims.is_empty() || bg.is_some() || ring.is_some() || !ripples.is_empty() {
+                if !prims.is_empty()
+                    || sel_poly.is_some()
+                    || rot_cursor.is_some()
+                    || ring.is_some()
+                    || !ripples.is_empty()
+                {
                     let w = scr_w as usize;
                     let h = scr_h as usize;
                     if canvas.len() != w * h {
@@ -812,27 +1567,111 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         canvas.fill(0);
                     }
 
-                    // 1. Optional `ink(bg)` backdrop veil
-                    if let Some((r, g, b, a)) = bg {
-                        let px = blend_over(0, r, g, b, a);
-                        canvas.fill(px);
-                    }
-
-                    // 2. DrawingScene & RasterInk primitives
+                    // Pass 1: Background highlighter strokes & platters/shapes
                     for p in &prims {
-                        render_primitive(&mut canvas, w, h, p, label_font);
+                        if matches!(
+                            p,
+                            DrawPrimitive::BgPolyline { .. }
+                                | DrawPrimitive::Platter { .. }
+                                | DrawPrimitive::Rect { .. }
+                                | DrawPrimitive::Circle { .. }
+                                | DrawPrimitive::Arc { .. }
+                        ) {
+                            render_non_label_primitive(&mut canvas, w, h, p);
+                        }
                     }
 
-                    // 3. Expanding click ripples
+                    // Pass 2: Foreground freehand pen..pen7 strokes
+                    for p in &prims {
+                        if matches!(p, DrawPrimitive::Polyline { .. }) {
+                            render_non_label_primitive(&mut canvas, w, h, p);
+                        }
+                    }
+
+                    // Pass 3: Grouped Skydive-style multi-line Label cards
+                    let labels: Vec<LabelCardItem<'_>> = prims
+                        .iter()
+                        .filter_map(|p| match p {
+                            DrawPrimitive::Label {
+                                x,
+                                y,
+                                text,
+                                color,
+                                size,
+                                emphasized,
+                                bg,
+                                ..
+                            } => Some(LabelCardItem {
+                                x: *x,
+                                y: *y,
+                                text: text.as_str(),
+                                color: *color,
+                                size: *size,
+                                emphasized: *emphasized,
+                                bg: *bg,
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    for card in group_labels_into_cards(&labels) {
+                        render_label_card(&mut canvas, w, h, &card, label_font);
+                    }
+
+                    // Pass 4: Selection lasso outline (fades gently over 1.6s)
+                    if let Some((ref poly, ts)) = sel_poly {
+                        let fade = (1.0 - ts.elapsed().as_secs_f32() / 1.6).clamp(0.0, 1.0);
+                        for seg in poly.windows(2) {
+                            draw_segment_aa_alpha(
+                                &mut canvas,
+                                w,
+                                h,
+                                seg[0].0,
+                                seg[0].1,
+                                seg[1].0,
+                                seg[1].1,
+                                2.5,
+                                (56, 189, 248),
+                                0.78 * fade,
+                            );
+                        }
+                    }
+
+                    // Pass 5: Rotated CUA pointer cue (only when `angle != 0`)
+                    if let Some((cx, cy, deg)) = rot_cursor {
+                        draw_rotated_cursor_cue(&mut canvas, w, h, cx, cy, deg);
+                    }
+
+                    // Pass 6: Expanding click ripples
                     for rip in &ripples {
                         let t = (rip.started.elapsed().as_secs_f32() / 0.32).clamp(0.0, 1.0);
                         let radius = 8.0 + t * 28.0;
                         let alpha = (1.0 - t) * (1.0 - t) * 0.85;
-                        draw_ring_aa(&mut canvas, w, h, rip.screen_x, rip.screen_y, radius, 2.5, rip.color, alpha);
-                        draw_circle_aa(&mut canvas, w, h, rip.screen_x, rip.screen_y, 3.5 * (1.0 - t), rip.color.0, rip.color.1, rip.color.2, alpha);
+                        draw_ring_aa(
+                            &mut canvas,
+                            w,
+                            h,
+                            rip.screen_x,
+                            rip.screen_y,
+                            radius,
+                            2.5,
+                            rip.color,
+                            alpha,
+                        );
+                        draw_circle_aa(
+                            &mut canvas,
+                            w,
+                            h,
+                            rip.screen_x,
+                            rip.screen_y,
+                            3.5 * (1.0 - t),
+                            rip.color.0,
+                            rip.color.1,
+                            rip.color.2,
+                            alpha,
+                        );
                     }
 
-                    // 4. Active High-Risk Confirm Target Ring (`ClickPausePill` reticle!)
+                    // Pass 7: Active High-Risk Confirm Target Ring (`ClickPausePill` reticle)
                     if let Some(ref cr) = ring {
                         let elapsed = cr.started.elapsed().as_secs_f32();
                         let frac = if cr.duration_ms > 0 {
@@ -841,9 +1680,34 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                             1.0
                         };
                         let pulse = 0.5 + 0.5 * (elapsed * 6.0).sin();
-                        let ring_col = if cr.critical { (248, 113, 113) } else { (251, 191, 36) };
-                        draw_circle_aa(&mut canvas, w, h, cr.screen_x, cr.screen_y, 34.0 + pulse * 6.0, ring_col.0, ring_col.1, ring_col.2, 0.14);
-                        draw_ring_aa(&mut canvas, w, h, cr.screen_x, cr.screen_y, 26.0, 3.5, (30, 41, 59), 0.72);
+                        let ring_col = if cr.critical {
+                            (248, 113, 113)
+                        } else {
+                            (251, 191, 36)
+                        };
+                        draw_circle_aa(
+                            &mut canvas,
+                            w,
+                            h,
+                            cr.screen_x,
+                            cr.screen_y,
+                            34.0 + pulse * 6.0,
+                            ring_col.0,
+                            ring_col.1,
+                            ring_col.2,
+                            0.14,
+                        );
+                        draw_ring_aa(
+                            &mut canvas,
+                            w,
+                            h,
+                            cr.screen_x,
+                            cr.screen_y,
+                            26.0,
+                            3.5,
+                            (30, 41, 59),
+                            0.72,
+                        );
                         draw_arc_aa(
                             &mut canvas,
                             w,
@@ -857,12 +1721,24 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                             ring_col,
                             0.98,
                         );
-                        draw_circle_aa(&mut canvas, w, h, cr.screen_x, cr.screen_y, 4.0, ring_col.0, ring_col.1, ring_col.2, 1.0);
+                        draw_circle_aa(
+                            &mut canvas,
+                            w,
+                            h,
+                            cr.screen_x,
+                            cr.screen_y,
+                            4.0,
+                            ring_col.0,
+                            ring_col.1,
+                            ring_col.2,
+                            1.0,
+                        );
                         if !cr.label.trim().is_empty() {
-                            let tw = crate::ui::render::measure_text_width(label_font, &cr.label).clamp(64, 340) as f32;
+                            let tw = measure_text_width(label_font, &cr.label).clamp(64, 340) as f32;
                             let bw = tw + 24.0;
                             let bh = 30.0;
-                            let bx = (cr.screen_x - bw * 0.5).clamp(12.0, (w as f32 - bw - 12.0).max(12.0));
+                            let bx = (cr.screen_x - bw * 0.5)
+                                .clamp(12.0, (w as f32 - bw - 12.0).max(12.0));
                             let by = if cr.screen_y + 42.0 + bh < h as f32 - 12.0 {
                                 cr.screen_y + 42.0
                             } else {
@@ -896,7 +1772,11 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                                     right: (bx + bw - 10.0) as i32,
                                     bottom: (by + bh) as i32,
                                 },
-                                win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX | win32::DT_END_ELLIPSIS,
+                                win32::DT_CENTER
+                                    | win32::DT_VCENTER
+                                    | win32::DT_SINGLELINE
+                                    | win32::DT_NOPREFIX
+                                    | win32::DT_END_ELLIPSIS,
                                 (248, 250, 252),
                             );
                         }
@@ -915,14 +1795,49 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
     }
 }
 
-fn render_primitive(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    prim: &DrawPrimitive,
-    default_font: win32::HFONT,
-) {
+fn draw_rotated_cursor_cue(buf: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, deg: f32) {
+    let rad = deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let rot = |dx: f32, dy: f32| (cx + dx * c - dy * s, cy + dx * s + dy * c);
+    let tip = rot(0.0, 0.0);
+    let left = rot(0.0, 22.0);
+    let right = rot(16.0, 14.0);
+    let tail = rot(9.0, 24.0);
+    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, left.0, left.1, 3.0, (15, 23, 42), 0.85);
+    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, right.0, right.1, 3.0, (15, 23, 42), 0.85);
+    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, tail.0, tail.1, 2.2, (56, 189, 248), 0.92);
+    draw_circle_aa(buf, w, h, tip.0, tip.1, 3.2, 56, 189, 248, 0.95);
+}
+
+fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPrimitive) {
     match prim {
+        DrawPrimitive::BgPolyline {
+            points,
+            stroke,
+            width,
+            ..
+        }
+        | DrawPrimitive::Polyline {
+            points,
+            stroke,
+            width,
+            ..
+        } => {
+            for seg in points.windows(2) {
+                draw_segment_aa_alpha(
+                    buf,
+                    w,
+                    h,
+                    seg[0].0,
+                    seg[0].1,
+                    seg[1].0,
+                    seg[1].1,
+                    *width,
+                    (stroke.0, stroke.1, stroke.2),
+                    stroke.3,
+                );
+            }
+        }
         DrawPrimitive::Rect {
             x1,
             y1,
@@ -937,7 +1852,22 @@ fn render_primitive(
             let pw = (x2 - x1).max(2.0);
             let ph = (y2 - y1).max(2.0);
             if let Some((r, g, b, a)) = fill {
-                draw_glass_pill(buf, w, h, *x1, *y1, pw, ph, *radius, (*r, *g, *b), (*r, *g, *b), *a, (*r, *g, *b), 0.0, None);
+                draw_glass_pill(
+                    buf,
+                    w,
+                    h,
+                    *x1,
+                    *y1,
+                    pw,
+                    ph,
+                    *radius,
+                    (*r, *g, *b),
+                    (*r, *g, *b),
+                    *a,
+                    (*r, *g, *b),
+                    0.0,
+                    None,
+                );
             }
             if let Some((r, g, b, a)) = stroke {
                 draw_stroke_pill_only(buf, w, h, *x1, *y1, pw, ph, *radius, (*r, *g, *b), *width, *a);
@@ -964,7 +1894,11 @@ fn render_primitive(
                 ph,
                 *radius,
                 (tint.0, tint.1, tint.2),
-                (tint.0.saturating_sub(10), tint.1.saturating_sub(10), tint.2.saturating_sub(10)),
+                (
+                    tint.0.saturating_sub(10),
+                    tint.1.saturating_sub(10),
+                    tint.2.saturating_sub(10),
+                ),
                 tint.3,
                 (148, 163, 184),
                 1.2,
@@ -999,93 +1933,153 @@ fn render_primitive(
         } => {
             let s0 = start_deg.to_radians();
             let sweep = (end_deg - start_deg).to_radians();
-            draw_arc_aa(buf, w, h, *cx, *cy, *r, *width, s0, sweep, (stroke.0, stroke.1, stroke.2), stroke.3);
+            draw_arc_aa(
+                buf,
+                w,
+                h,
+                *cx,
+                *cy,
+                *r,
+                *width,
+                s0,
+                sweep,
+                (stroke.0, stroke.1, stroke.2),
+                stroke.3,
+            );
         }
-        DrawPrimitive::Polyline {
-            points,
-            stroke,
-            width,
-            ..
-        } => {
-            for seg in points.windows(2) {
-                draw_segment_aa_alpha(
-                    buf,
-                    w,
-                    h,
-                    seg[0].0,
-                    seg[0].1,
-                    seg[1].0,
-                    seg[1].1,
-                    *width,
-                    (stroke.0, stroke.1, stroke.2),
-                    stroke.3,
-                );
-            }
-        }
-        DrawPrimitive::Label {
-            x,
-            y,
-            text,
-            color,
+        DrawPrimitive::Label { .. } => {}
+    }
+}
+
+fn render_label_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    card: &[LabelCardItem<'_>],
+    default_font: win32::HFONT,
+) {
+    let Some(first) = card.first() else {
+        return;
+    };
+    let size = first.size;
+    let custom = if (size - 20.0).abs() > 2.0 || first.emphasized {
+        Some(create_ui_font(
+            "Inter",
             size,
-            emphasized,
-            ..
-        } => {
-            let custom = if (*size - 20.0).abs() > 2.5 || *emphasized {
-                Some(create_ui_font(
-                    "Inter",
-                    *size,
-                    if *emphasized { win32::FW_BOLD } else { win32::FW_SEMIBOLD },
-                ))
+            if first.emphasized {
+                win32::FW_BOLD
             } else {
-                None
-            };
-            let font = custom.unwrap_or(default_font);
-            let tw = crate::ui::render::measure_text_width(font, text).min((w as i32) - 48).max(40);
-            let pad_x = 14.0f32;
-            let pad_y = 8.0f32;
-            let bh = size.max(18.0) + pad_y * 2.0;
-            let bw = tw as f32 + pad_x * 2.0;
-            let bx = (*x - bw * 0.5).clamp(12.0, (w as f32 - bw - 12.0).max(12.0));
-            let by = (*y - bh * 0.5).clamp(12.0, (h as f32 - bh - 12.0).max(12.0));
-            // Crisp dark legibility pill behind text1/label
-            draw_glass_pill(
-                buf,
-                w,
-                h,
-                bx,
-                by,
-                bw,
-                bh,
-                (bh * 0.45).min(16.0),
-                (20, 25, 34),
-                (14, 18, 26),
-                0.86,
-                (78, 92, 118),
-                1.0,
-                Some((186, 214, 248)),
-            );
-            let rect = win32::RECT {
-                left: (bx + pad_x).round() as i32,
-                top: by.round() as i32,
-                right: (bx + bw - pad_x).round() as i32,
-                bottom: (by + bh).round() as i32,
-            };
-            blend_gdi_text_alpha(
-                buf,
-                w,
-                h,
-                font,
-                text,
-                rect,
-                win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_END_ELLIPSIS | win32::DT_NOPREFIX,
-                (color.0, color.1, color.2),
-                color.3,
-            );
-            if let Some(f) = custom {
-                crate::ui::render::delete_ui_font(f);
-            }
+                win32::FW_SEMIBOLD
+            },
+        ))
+    } else {
+        None
+    };
+    let font = custom.unwrap_or(default_font);
+    let max_text_w = ((w as f32 * 0.44).round() as i32)
+        .clamp(320, (w as i32 - 96).max(320));
+    let pad_x = (size * 0.72).clamp(14.0, 28.0);
+    let pad_y = (size * 0.48).clamp(10.0, 20.0);
+    let line_gap = (size * 0.24).clamp(4.0, 12.0);
+
+    let mut measured_lines: Vec<(&LabelCardItem<'_>, i32, i32)> = Vec::with_capacity(card.len());
+    let mut content_w = 48i32;
+    let mut total_text_h = 0i32;
+
+    for (idx, item) in card.iter().enumerate() {
+        let single_w = measure_text_width(font, item.text).max(24);
+        let (lw, lh) = if single_w > max_text_w {
+            let wh = measure_wrapped_text_height(font, item.text, max_text_w)
+                .max((size * 1.32).round() as i32);
+            (max_text_w, wh)
+        } else {
+            (single_w, (size * 1.28).round().max(18.0) as i32)
+        };
+        content_w = content_w.max(lw);
+        if idx > 0 {
+            total_text_h += line_gap.round() as i32;
         }
+        total_text_h += lh;
+        measured_lines.push((item, lw, lh));
+    }
+
+    let bw = content_w as f32 + pad_x * 2.0;
+    let bh = total_text_h as f32 + pad_y * 2.0;
+    let radius = (size * 0.56).clamp(12.0, 22.0).min(bh * 0.46);
+    let bx = (first.x - bw * 0.5).clamp(16.0, (w as f32 - bw - 16.0).max(16.0));
+    let by = if card.len() == 1 {
+        (first.y - bh * 0.5).clamp(16.0, (h as f32 - bh - 16.0).max(16.0))
+    } else {
+        (first.y - pad_y - size * 0.5).clamp(16.0, (h as f32 - bh - 16.0).max(16.0))
+    };
+
+    let (fill_top, fill_bot, fill_alpha, border_col, specular) =
+        auto_card_backdrop(first.color, first.bg);
+
+    draw_colored_shadow_pill(
+        buf,
+        w,
+        h,
+        bx,
+        by,
+        bw,
+        bh,
+        radius,
+        (size * 0.16).clamp(3.0, 8.0),
+        (size * 0.45).clamp(8.0, 18.0),
+        (6, 10, 18),
+        0.24,
+    );
+    draw_glass_pill(
+        buf,
+        w,
+        h,
+        bx,
+        by,
+        bw,
+        bh,
+        radius,
+        fill_top,
+        fill_bot,
+        fill_alpha,
+        border_col,
+        1.0,
+        specular,
+    );
+
+    let multi = card.len() > 1;
+    let mut cur_y = by + pad_y;
+    for (item, _lw, lh) in measured_lines {
+        let is_wrapped = measure_text_width(font, item.text) > max_text_w;
+        let rect = win32::RECT {
+            left: (bx + pad_x).round() as i32,
+            top: cur_y.round() as i32,
+            right: (bx + bw - pad_x).round() as i32,
+            bottom: (cur_y + lh as f32 + 4.0).round() as i32,
+        };
+        let fmt = if is_wrapped {
+            win32::DT_WORDBREAK | win32::DT_NOPREFIX
+        } else if multi {
+            win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX
+        } else {
+            win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX
+        };
+        blend_gdi_text_alpha(
+            buf,
+            w,
+            h,
+            font,
+            item.text,
+            rect,
+            fmt,
+            (item.color.0, item.color.1, item.color.2),
+            item.color.3,
+        );
+        cur_y += lh as f32 + line_gap;
+    }
+
+    if let Some(f) = custom {
+        crate::ui::render::delete_ui_font(f);
     }
 }
 
@@ -1101,4 +2095,254 @@ fn peek_msg(msg: &mut win32::MSG) -> bool {
         ) -> win32::BOOL;
     }
     unsafe { PeekMessageW(msg, ptr::null_mut(), 0, 0, 1) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bg_on_off_sets_label_background_not_fullscreen() {
+        let ctrl = OverlayController::new();
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"bg","gesture":"on","color":"black","points":[]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        {
+            let s = ctrl.scene.lock().unwrap();
+            assert!(s.label_bg.is_some());
+            assert!(s.is_empty()); // No full-screen flash before any visible label/stroke
+        }
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":20.0,"points":["400,500"],"text":"Line 1"}),
+            Some("cmd_1"),
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"bg","gesture":"off","points":[]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        let s = ctrl.scene.lock().unwrap();
+        assert!(s.label_bg.is_none());
+        assert_eq!(s.primitives.len(), 1);
+        match &s.primitives[0] {
+            DrawPrimitive::Label { bg, text, .. } => {
+                assert!(bg.is_some());
+                assert_eq!(text, "Line 1");
+            }
+            other => panic!("expected label, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn bg_highlighter_move_down_up_draws_bg_polyline() {
+        let ctrl = OverlayController::new();
+        for cmd in [
+            json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["100,200"]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"down","color":"yellow","size":30,"points":[]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["250,200"]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"up","points":[]}),
+        ] {
+            ctrl.apply_command_to_scene(&cmd, None, 1280, 720, 0, 0, 1280, 720);
+        }
+        let s = ctrl.scene.lock().unwrap();
+        assert!(s.bg_pen_down.is_none());
+        assert!(s
+            .primitives
+            .iter()
+            .any(|p| matches!(p, DrawPrimitive::BgPolyline { .. })));
+    }
+
+    #[test]
+    fn spatial_eraser_only_removes_touched_label_and_splits_stroke() {
+        let ctrl = OverlayController::new();
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":20.0,"points":["300,200"],"text":"Keep me"}),
+            Some("c1"),
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":20.0,"points":["300,560"],"text":"Erase me"}),
+            Some("c2"),
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"eraser","size":60.0,"points":["260,560","340,560"]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        let s = ctrl.scene.lock().unwrap();
+        assert_eq!(s.primitives.len(), 1);
+        match &s.primitives[0] {
+            DrawPrimitive::Label { text, .. } => assert_eq!(text, "Keep me"),
+            other => panic!("unexpected {:?}", other),
+        }
+        drop(s);
+
+        // Erasing the middle of a multi-point stroke splits it into two surviving pieces
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":6.0,"points":["100,400","200,400","300,400","400,400","500,400"]}),
+            Some("stroke_1"),
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"eraser","size":40.0,"points":["300,380","300,420"]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        let s = ctrl.scene.lock().unwrap();
+        let poly_count = s
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, DrawPrimitive::Polyline { .. }))
+            .count();
+        assert_eq!(poly_count, 2);
+    }
+
+    #[test]
+    fn preview_and_ready_with_same_command_id_do_not_duplicate_label() {
+        let ctrl = OverlayController::new();
+        let cmd = json!({"type":"computer.ink","tool":"text1","color":"white","size":20.0,"points":["640,360"],"text":"Hello"});
+        ctrl.apply_command_to_scene(&cmd, Some("cmd_42"), 1280, 720, 0, 0, 1280, 720);
+        ctrl.apply_command_to_scene(&cmd, Some("cmd_42"), 1280, 720, 0, 0, 1280, 720);
+        ctrl.apply_command_to_scene(&cmd, None, 1280, 720, 0, 0, 1280, 720);
+        let s = ctrl.scene.lock().unwrap();
+        assert_eq!(s.primitives.len(), 1);
+    }
+
+    #[test]
+    fn selection_copy_paste_and_cut_transform_primitives() {
+        let ctrl = OverlayController::new();
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":6.0,"points":["760,350","790,350","800,340"]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","points":["748,330","815,330","815,390","748,390","748,330"]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","gesture":"copy","points":[]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","gesture":"paste","points":["850,350"]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        assert_eq!(ctrl.scene.lock().unwrap().primitives.len(), 2);
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","gesture":"cut","points":[]}),
+            None,
+            1280,
+            720,
+            0,
+            0,
+            1280,
+            720,
+        );
+        assert_eq!(ctrl.scene.lock().unwrap().primitives.len(), 1);
+    }
+
+    #[test]
+    fn consecutive_labels_group_into_single_card() {
+        let items = vec![
+            LabelCardItem {
+                x: 490.0,
+                y: 575.0,
+                text: "第一行",
+                color: (255, 255, 255, 0.96),
+                size: 24.0,
+                emphasized: false,
+                bg: Some((18, 22, 28, 0.90)),
+            },
+            LabelCardItem {
+                x: 490.0,
+                y: 605.0,
+                text: "第二行",
+                color: (255, 255, 255, 0.96),
+                size: 24.0,
+                emphasized: false,
+                bg: Some((18, 22, 28, 0.90)),
+            },
+            LabelCardItem {
+                x: 900.0,
+                y: 120.0,
+                text: "远处单独标签",
+                color: (255, 255, 255, 0.96),
+                size: 24.0,
+                emphasized: false,
+                bg: Some((18, 22, 28, 0.90)),
+            },
+        ];
+        let cards = group_labels_into_cards(&items);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].len(), 2);
+        assert_eq!(cards[1].len(), 1);
+    }
 }
