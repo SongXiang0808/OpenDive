@@ -363,6 +363,11 @@ impl DllRtcPeer {
         unsafe { (self.fn_send_v2)(self.handle, b.as_ptr(), b.len(), false) }
     }
 
+    pub fn send_binary(&self, data: &[u8]) -> bool {
+        let _g = self.call_lock.lock().unwrap();
+        unsafe { (self.fn_send_v2)(self.handle, data.as_ptr(), data.len(), true) }
+    }
+
     /// Triggers an asynchronous WebRTC statistics snapshot (delivered on the RTC thread into `RtcShared::stats`).
     pub fn request_stats(&self) {
         let _g = self.call_lock.lock().unwrap();
@@ -423,6 +428,7 @@ impl RtcPeer{
     pub fn audio_ready(&self)->bool{match self{Self::Dll(p)=>p.audio_ready(),Self::Rust(p)=>p.audio_ready()}}
     pub fn push_audio_pcm16_48k_mono(&self,s:&[i16])->bool{match self{Self::Dll(p)=>p.push_audio_pcm16_48k_mono(s),Self::Rust(p)=>p.push_audio_pcm16_48k_mono(s)}}
     pub fn send_json(&self,s:&str)->bool{match self{Self::Dll(p)=>p.send_json(s),Self::Rust(p)=>p.send_json(s)}}
+    pub fn send_binary(&self,data:&[u8])->bool{match self{Self::Dll(p)=>p.send_binary(data),Self::Rust(_)=>false}}
     pub fn request_stats(&self){match self{Self::Dll(p)=>p.request_stats(),Self::Rust(p)=>p.request_stats()}}
     pub fn stats(&self)->RtcStats{match self{Self::Dll(p)=>p.stats(),Self::Rust(p)=>p.stats()}}
     pub fn control_transport_stats(&self)->Option<opendive_rust_media_transport::compat_rtc::ControlTransportStats>{match self{Self::Dll(_)=>None,Self::Rust(p)=>Some(p.control_transport_stats())}}

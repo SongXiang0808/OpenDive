@@ -36,6 +36,7 @@ pub struct JwtClaims {
     pub plan_type: Option<String>,
     pub account_id: Option<String>,
     pub email: Option<String>,
+    pub sub: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,12 +152,17 @@ pub fn decode_jwt_claims(jwt: &str) -> JwtClaims {
         .or_else(|| profile_obj.and_then(|p| p.get("email")))
         .and_then(|e| e.as_str())
         .map(|s| s.to_string());
+    let sub = v
+        .get("sub")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
 
     JwtClaims {
         exp_unix,
         plan_type,
         account_id,
         email,
+        sub,
     }
 }
 

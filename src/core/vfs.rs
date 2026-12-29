@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+const DEFAULT_PREFERENCES_CONTENT: &str = "# OpenDive Preferences\n\n- Language: zh-CN / en-US\n- High-risk operations require explicit confirmation.\n";
+const DEFAULT_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nLong-term notes and user preferences remembered across Skydive tasks.\n";
+const RESET_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nMemory reset by user.\n";
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -107,7 +111,7 @@ impl VfsStore {
             .or_insert_with(|| VfsFileEntry {
                 path: "preferences.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Preferences\n\n- Language: zh-CN / en-US\n- High-risk operations require explicit confirmation.\n".to_string(),
+                contents: DEFAULT_PREFERENCES_CONTENT.to_string(),
                 touched_unix: now,
             });
         ws.files
@@ -115,7 +119,7 @@ impl VfsStore {
             .or_insert_with(|| VfsFileEntry {
                 path: "memory.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Memory\n\nLong-term notes and user preferences remembered across Skydive tasks.\n".to_string(),
+                contents: DEFAULT_MEMORY_CONTENT.to_string(),
                 touched_unix: now,
             });
 
@@ -388,13 +392,14 @@ impl VfsStore {
             VfsFileEntry {
                 path: "memory.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Memory\n\nMemory reset by user.\n".to_string(),
+                contents: RESET_MEMORY_CONTENT.to_string(),
                 touched_unix: now,
             },
         );
         self.ws.tasks.clear();
         self.ws.active_task_id = None;
         self.ws.working_title = None;
+        let _ = crate::core::task_memory::reset_all(&self.data_dir.join("task_memory"));
         let _ = self.sync_disk();
         Ok(())
     }
@@ -513,6 +518,120 @@ impl VfsStore {
 
     pub fn list_tasks(&self) -> Vec<TaskRecord> {
         self.ws.tasks.clone()
+    }
+
+    /// Builds optional standing instructions from customized user VFS files (`preferences.md`,
+    /// `memory.md`, and root-level notes) for Skydive's native `session.context` field.
+    /// Untouched default templates are skipped so fresh installs send no noise.
+    pub fn build_standing_context(&self, max_chars: usize) -> Option<String> {
+        if max_chars == 0 {
+            return None;
+        }
+        let mut sections: Vec<String> = Vec::new();
+        let mut push_if_custom = |path: &str, entry: &VfsFileEntry| {
+            let trimmed = entry.contents.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if path == "preferences.md" && trimmed == DEFAULT_PREFERENCES_CONTENT.trim() {
+                return;
+            }
+            if path == "memory.md"
+                && (trimmed == DEFAULT_MEMORY_CONTENT.trim()
+                    || trimmed == RESET_MEMORY_CONTENT.trim())
+            {
+                return;
+            }
+            sections.push(format!("[{}]\n{}", path, trimmed));
+        };
+
+        if let Some(p) = self.ws.files.get("preferences.md") {
+            push_if_custom("preferences.md", p);
+        }
+        if let Some(m) = self.ws.files.get("memory.md") {
+            push_if_custom("memory.md", m);
+        }
+        for (path, entry) in &self.ws.files {
+            if path == "preferences.md" || path == "memory.md" || path.contains('/') {
+                continue;
+            }
+            push_if_custom(path, entry);
+        }
+
+        if sections.is_empty() {
+            return None;
+        }
+        let joined = sections.join("\n\n");
+        let bounded: String = joined.chars().take(max_chars).collect();
+        let trimmed = bounded.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Mirrors an official Skydive Client-Side Memory task upsert into the local Web Panel
+    /// task list without synthesizing spurious note files.
+    pub fn sync_native_task(&mut self, task_id: u64, title: Option<&str>, state: Option<&str>) {
+        let now = now_unix_secs();
+        let id = format!("task{}", task_id);
+        let mapped_state = match state {
+            Some("done") => "finished",
+            Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => "active",
+        };
+        let clean_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(180).collect::<String>());
+
+        if let Some(existing) = self.ws.tasks.iter_mut().find(|t| t.id == id) {
+            if let Some(ref t) = clean_title {
+                existing.title = t.clone();
+            }
+            existing.state = mapped_state.to_string();
+            existing.updated_unix = now;
+        } else {
+            let rec = TaskRecord {
+                id: id.clone(),
+                title: clean_title
+                    .clone()
+                    .unwrap_or_else(|| format!("Task {}", task_id)),
+                state: mapped_state.to_string(),
+                created_unix: now,
+                updated_unix: now,
+                notes_path: None,
+            };
+            self.ws.tasks.insert(0, rec);
+            if self.ws.tasks.len() > 64 {
+                self.ws.tasks.truncate(64);
+            }
+        }
+
+        if mapped_state == "active" {
+            self.ws.active_task_id = Some(id);
+            if let Some(t) = clean_title {
+                self.ws.working_title = Some(t);
+            }
+        } else if self.ws.active_task_id.as_deref() == Some(id.as_str()) {
+            self.ws.active_task_id = None;
+        }
+        let _ = self.sync_disk();
+    }
+
+    /// Removes a mirrored native task when `delete_task_ids` arrives from `memory.update`.
+    pub fn delete_native_task(&mut self, task_id: u64) {
+        let id = format!("task{}", task_id);
+        let before = self.ws.tasks.len();
+        self.ws.tasks.retain(|t| t.id != id);
+        if self.ws.active_task_id.as_deref() == Some(id.as_str()) {
+            self.ws.active_task_id = None;
+            self.ws.working_title = None;
+        }
+        if self.ws.tasks.len() != before {
+            let _ = self.sync_disk();
+        }
     }
 
     // --- Recent Sessions & Feedback (`FeedbackWindowWindows`) ---
@@ -811,6 +930,33 @@ mod tests {
         let del = "*** Begin Patch\n*** Delete File: task1/notes.md\n*** End Patch";
         store.apply_patch(del).unwrap();
         assert!(store.read_file("task1/notes.md").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_standing_context_skips_defaults_and_includes_edits() {
+        let dir = std::env::temp_dir().join(format!("opendive_vfs_ctx_{}", Uuid::new_v4().simple()));
+        let mut store = VfsStore::load_from_dir(dir.clone());
+        assert!(store.build_standing_context(2000).is_none());
+
+        store
+            .write_file("memory.md", "# OpenDive Memory\n\nAlways reply on screen first.\n".to_string())
+            .unwrap();
+        let ctx = store.build_standing_context(2000).unwrap();
+        assert!(ctx.contains("[memory.md]"));
+        assert!(ctx.contains("Always reply on screen first."));
+        assert!(!ctx.contains("[preferences.md]"));
+
+        store.sync_native_task(42, Some("Reply on screen"), Some("active"));
+        assert_eq!(store.working_title().as_deref(), Some("Reply on screen"));
+        assert_eq!(store.list_tasks()[0].id, "task42");
+        assert_eq!(store.list_tasks()[0].state, "active");
+
+        store.sync_native_task(42, Some("Reply on screen"), Some("done"));
+        assert_eq!(store.list_tasks()[0].state, "finished");
+
+        store.delete_native_task(42);
+        assert!(store.list_tasks().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

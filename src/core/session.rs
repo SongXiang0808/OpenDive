@@ -4,6 +4,7 @@
 
 use crate::core::accounts::{refresh_oauth_token, SharedAppState, StoredAccount};
 use crate::core::recorder::{SessionMeta, SessionRecorder};
+use crate::core::task_memory::{self, MemoryHandleResult, MemoryOutbound, TaskMemorySession};
 use crate::core::{auth, logx};
 use crate::input::{
     build_command_results_json, now_ntp_ms, snapshot_desktop_context,
@@ -224,6 +225,162 @@ fn audio_observability_ready_ack_exact_diagnostic_only(){
   let mut bad=v.clone();bad[k]=other;assert!(!ready_ack_matches(&q,&bad));
  }
 }
+fn prepare_official_offer(
+    codex_auth: &auth::CodexAuth,
+    data_dir: &std::path::Path,
+    cfg: &SessionConfig,
+    standing_context: Option<&str>,
+    offer_sdp: &str,
+) -> (Value, Option<TaskMemorySession>) {
+    let ctx = signaling::build_official_skydive_context(
+        cfg.width,
+        cfg.height,
+        !cfg.prompt.trim().is_empty(),
+        standing_context,
+    );
+    let mut payload = signaling::build_official_bootstrap_payload(
+        &cfg.prompt,
+        offer_sdp,
+        &cfg.model,
+        &cfg.reasoning,
+        Some(&ctx),
+    );
+    let mem_dir = data_dir.join("task_memory");
+    let mem_key = task_memory::namespace_for_auth(codex_auth);
+    match TaskMemorySession::open(&mem_dir, &mem_key) {
+        Ok(mut mem) => {
+            let mut candidate_session = payload["session"].clone();
+            match mem.extend_offer(&mut candidate_session) {
+                Ok(()) => {
+                    payload["session"] = candidate_session;
+                    logx::info(
+                        "MEM",
+                        &format!(
+                            "Attached native task memory (rev={}, resume={}, tasks={}, items={})",
+                            mem.revision(),
+                            mem.is_resuming(),
+                            mem.task_count(),
+                            mem.item_count(),
+                        ),
+                    );
+                    (payload, Some(mem))
+                }
+                Err(e) => {
+                    logx::warn("MEM", &format!("Skipping task memory on offer: {}", e));
+                    (payload, None)
+                }
+            }
+        }
+        Err(e) => {
+            logx::warn("MEM", &format!("Task memory unavailable: {}", e));
+            (payload, None)
+        }
+    }
+}
+
+fn dispatch_memory_result(
+    res: &MemoryHandleResult,
+    rtc: &RtcPeer,
+    shared_state: &SharedAppState,
+    emit: &impl Fn(UiEvent),
+) -> bool {
+    let mut binary_chunks = 0usize;
+    let mut json_chunks = 0usize;
+    let mut all_ok = true;
+    for item in &res.outbound {
+        match item {
+            MemoryOutbound::Json(v) => {
+                if v["type"] == "memory.history.page" {
+                    json_chunks += 1;
+                }
+                if !rtc.send_json(&v.to_string()) {
+                    all_ok = false;
+                }
+            }
+            MemoryOutbound::Binary(bytes) => {
+                binary_chunks += 1;
+                if !rtc.send_binary(bytes) {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    if let Some(rev) = res.committed_revision {
+        logx::info(
+            "MEM",
+            &format!(
+                "Committed revision={} (task_deltas={}, ok={})",
+                rev,
+                res.task_deltas.len(),
+                all_ok
+            ),
+        );
+    }
+    if res.deferred_initial_page {
+        logx::info("MEM", "Deferred initial history page until first memory.update");
+    }
+    if res.sent_history_page {
+        logx::info(
+            "MEM",
+            &format!(
+                "Sent history page (binary_chunks={}, json_chunks={}, ok={})",
+                binary_chunks, json_chunks, all_ok
+            ),
+        );
+    }
+    if !res.task_deltas.is_empty() {
+        let mut latest_label: Option<String> = None;
+        if let Ok(mut vfs) = shared_state.vfs.lock() {
+            for d in &res.task_deltas {
+                if d.deleted {
+                    vfs.delete_native_task(d.id);
+                } else {
+                    vfs.sync_native_task(d.id, d.title.as_deref(), d.state.as_deref());
+                    if let Some(ref title) = d.title {
+                        if d.state.as_deref() == Some("active") || latest_label.is_none() {
+                            latest_label = Some(title.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(lbl) = latest_label {
+            emit(UiEvent::TaskLabel(lbl));
+        }
+    }
+    res.sent_history_page
+}
+
+fn send_typed_input(
+    rtc: &RtcPeer,
+    recorder: &Option<Arc<SessionRecorder>>,
+    text: &str,
+    emit: &impl Fn(UiEvent),
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let msg_val = json!({
+        "type": "input.text.append",
+        "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+        "source": "typed",
+        "submission_id": Uuid::new_v4().to_string(),
+        "text": trimmed,
+    });
+    let msg = msg_val.to_string();
+    let ok = rtc.send_json(&msg);
+    if let Some(ref rec) = recorder {
+        rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+    }
+    logx::info(
+        "STEER",
+        &format!("Sent typed input ({} chars, ok={})", trimmed.len(), ok),
+    );
+    emit(UiEvent::ActionUpdate(format!("Sent: {}", trimmed)));
+    ok
+}
+
 pub async fn run_session(
     cfg: SessionConfig,
     shared_state: Arc<SharedAppState>,
@@ -263,15 +420,17 @@ pub async fn run_session(
     shared_state.set_live_status("Connecting", None, None);
 
     // Pull candidate accounts from the managed pool (only needed for official OpenAI Skydive)
-    let (candidates, auto_refresh, proxy_override, custom_rtc_ep, custom_rtc_key): (
+    let (candidates, auto_refresh, proxy_override, custom_rtc_ep, custom_rtc_key, data_dir): (
         Vec<StoredAccount>,
         bool,
         Option<String>,
         Option<String>,
         Option<String>,
+        std::path::PathBuf,
     ) = {
         let mut store = shared_state.store.lock().unwrap();
         let settings = store.settings();
+        let dir = store.data_dir().to_path_buf();
         let list = if is_custom_webrtc {
             Vec::new()
         } else {
@@ -280,7 +439,16 @@ pub async fn run_session(
         let px = cfg.proxy_override.clone().or(settings.proxy_override);
         let ep = cfg.lora_endpoint.clone().or(settings.lora_endpoint);
         let key = cfg.lora_api_key.clone().or(settings.lora_api_key);
-        (list, settings.auto_refresh, px, ep, key)
+        (list, settings.auto_refresh, px, ep, key, dir)
+    };
+    let standing_context: Option<String> = if !is_custom_webrtc {
+        shared_state
+            .vfs
+            .lock()
+            .ok()
+            .and_then(|vfs| vfs.build_standing_context(6000))
+    } else {
+        None
     };
 
     let fallback_auth = if is_custom_webrtc {
@@ -481,6 +649,7 @@ pub async fn run_session(
 
     // Signaling: either custom native WebRTC `/realtime/sd` or OpenAI Codex multi-account pool
     let mut fresh_signaling_recovered=false;
+    let mut active_memory: Option<TaskMemorySession> = None;
     let (answer, active_acct_label) = if is_custom_webrtc {
         let ep = custom_rtc_ep.as_deref().unwrap_or_default();
         emit(UiEvent::Connecting("Negotiating WebRTC (/realtime/sd)…".to_string()));
@@ -525,22 +694,20 @@ pub async fn run_session(
         }
     } else if let Some(fb) = fallback_auth {
         emit(UiEvent::Connecting("Connecting to Skydive…".to_string()));
-        match signaling::exchange_offer(
-            &fb,
-            &cfg.prompt,
-            &offer_sdp,
-            &cfg.model,
-            &cfg.reasoning,
-            proxy_override.as_deref(),
-        )
-        .await
+        let (offer_payload, mem_opt) =
+            prepare_official_offer(&fb, &data_dir, &cfg, standing_context.as_deref(), &offer_sdp);
+        match signaling::exchange_offer_payload(&fb, &offer_payload, proxy_override.as_deref())
+            .await
         {
-            Ok(ans) => (
-                ans,
-                fb.email
-                    .or(fb.plan_type)
-                    .unwrap_or_else(|| "codex-auth".to_string()),
-            ),
+            Ok(ans) => {
+                active_memory = mem_opt;
+                (
+                    ans,
+                    fb.email
+                        .or(fb.plan_type)
+                        .unwrap_or_else(|| "codex-auth".to_string()),
+                )
+            }
             Err(e) => {
                 let msg = e.message().to_string();
                 logx::error("HTTP", &msg);
@@ -606,12 +773,16 @@ pub async fn run_session(
             shared_state.set_live_status("Connecting", Some(label.clone()), None);
 
             let codex_auth = acct.to_codex_auth();
-            match signaling::exchange_offer(
+            let (offer_payload, mem_opt) = prepare_official_offer(
                 &codex_auth,
-                &cfg.prompt,
+                &data_dir,
+                &cfg,
+                standing_context.as_deref(),
                 &offer_sdp,
-                &cfg.model,
-                &cfg.reasoning,
+            );
+            match signaling::exchange_offer_payload(
+                &codex_auth,
+                &offer_payload,
                 proxy_override.as_deref(),
             )
             .await
@@ -620,14 +791,17 @@ pub async fn run_session(
                     if let Ok(mut store) = shared_state.store.lock() {
                         store.mark_used(&acct.id);
                     }
+                    active_memory = mem_opt;
                     chosen_ans = Some(ans);
                     chosen_label = label;
                     break;
                 }
                 Err(SignalingError::AuthExpired(msg)) => {
+                    drop(mem_opt);
                     logx::warn("ACCT", &format!("{} returned 401: {}", label, msg));
                     // Reactive OAuth refresh retry once on 401
                     let mut retry_ok = None;
+                    let mut retry_mem = None;
                     if auto_refresh {
                         if let Some(ref rt) = acct.refresh_token.clone() {
                             emit(UiEvent::Connecting(format!("Refreshing {}…", label)));
@@ -640,17 +814,23 @@ pub async fn run_session(
                                             acct = updated;
                                         }
                                     }
-                                    if let Ok(ans2) = signaling::exchange_offer(
-                                        &acct.to_codex_auth(),
-                                        &cfg.prompt,
+                                    let refreshed_auth = acct.to_codex_auth();
+                                    let (retry_payload, mem2) = prepare_official_offer(
+                                        &refreshed_auth,
+                                        &data_dir,
+                                        &cfg,
+                                        standing_context.as_deref(),
                                         &offer_sdp,
-                                        &cfg.model,
-                                        &cfg.reasoning,
+                                    );
+                                    if let Ok(ans2) = signaling::exchange_offer_payload(
+                                        &refreshed_auth,
+                                        &retry_payload,
                                         proxy_override.as_deref(),
                                     )
                                     .await
                                     {
                                         retry_ok = Some(ans2);
+                                        retry_mem = mem2;
                                     }
                                 }
                                 Err(re) => {
@@ -666,6 +846,7 @@ pub async fn run_session(
                         if let Ok(mut store) = shared_state.store.lock() {
                             store.mark_used(&acct.id);
                         }
+                        active_memory = retry_mem;
                         chosen_ans = Some(ans2);
                         chosen_label = label;
                         break;
@@ -736,6 +917,9 @@ pub async fn run_session(
     // Wait for WebRTC DataChannel session.created (up to 12s)
     let mut session_id = answer.session_id.clone();
     let mut session_created = false;
+    let mut memory_draft: Option<String> = None;
+    let mut sent_history_page = false;
+    let mut memory_deadline: Option<tokio::time::Instant> = None;
     let mut epoch_protocol=false;
     let mut terminal_protocol=false;
     let mut delivery_protocol=false;
@@ -749,11 +933,65 @@ pub async fn run_session(
         match tokio::time::timeout(Duration::from_millis(100), rtc_rx.recv()).await {
             Ok(Some(RtcEvent::DataMessage(txt))) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if let Some(ref rec) = recorder {
-                        rec.record_event("rtc.recv", v.clone());
+                        if ev_type.starts_with("memory.")
+                            || (ev_type == "session.created" && active_memory.is_some())
+                        {
+                            rec.record_event(
+                                "rtc.recv",
+                                json!({ "type": ev_type, "memory_redacted": true }),
+                            );
+                        } else {
+                            rec.record_event("rtc.recv", v.clone());
+                        }
                     }
-                    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    match ev_type {
+                        k if k.starts_with("memory.") => {
+                            if let Some(ref mut mem) = active_memory {
+                                match mem.handle_event(&v) {
+                                    Ok(res) => {
+                                        if res.deferred_initial_page {
+                                            memory_deadline = Some(
+                                                tokio::time::Instant::now()
+                                                    + Duration::from_secs(3),
+                                            );
+                                        }
+                                        if dispatch_memory_result(&res, &rtc, &shared_state, &emit)
+                                        {
+                                            sent_history_page = true;
+                                            memory_deadline = None;
+                                            if let Some(text) = memory_draft.take() {
+                                                send_typed_input(&rtc, &recorder, &text, &emit);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        logx::warn("MEM", &format!("{} handling error: {}", k, e));
+                                    }
+                                }
+                            }
+                        }
                         "session.created" => {
+                            if let Some(ref mut mem) = active_memory {
+                                if let Err(e) = mem.handle_event(&v) {
+                                    logx::warn(
+                                        "MEM",
+                                        &format!("session.created memory check: {}", e),
+                                    );
+                                }
+                                if let Some(text) = mem.take_draft() {
+                                    if sent_history_page {
+                                        send_typed_input(&rtc, &recorder, &text, &emit);
+                                    } else {
+                                        memory_draft = Some(text);
+                                        memory_deadline = Some(
+                                            tokio::time::Instant::now()
+                                                + Duration::from_millis(1500),
+                                        );
+                                    }
+                                }
+                            }
                             session_id = v
                                 .get("session")
                                 .and_then(|s| s.get("id"))
@@ -1124,6 +1362,7 @@ pub async fn run_session(
                 let terminal_kind=raw_kind.trim_start_matches("computer.");
                 let is_finish=matches!(terminal_kind,"stop"|"hangup"|"task.finish"|"done");
                 let exact_terminal=terminal_protocol&&raw_kind=="computer.task.finish";
+                executor.active_command_id = Some(rc.command_id.clone());
                 let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if is_finish&&executor.frame_authority.is_some()&&!exact_terminal{
                         ExecOutcome::failed("Exact-frame task completion requires negotiated terminal protocol".into(),"terminal_capability_unavailable")
@@ -1143,6 +1382,7 @@ pub async fn run_session(
                         executor.execute_bound(&rc.command,rc.observation_ref.as_ref())
                     }
                 }));
+                executor.active_command_id = None;
                 let mut outcome = match exec_res {
                     Ok(o) => o,
                     Err(p) => {
@@ -1259,7 +1499,7 @@ pub async fn run_session(
                     shared_w.update_live_metrics(None, Some(outcome.summary.clone()));
                     let _ = ui_tx_w.send(UiEvent::ActionUpdate(outcome.summary.clone()));
                 }
-                if outcome.code == Some("user_takeover") {
+                if is_custom_webrtc && outcome.code == Some("user_takeover") {
                     let mut ev=json!({"type":"computer.user_takeover","command_id":rc.command_id,"reason":"human_mouse_moved","timestamp":now_ntp_ms()});
                     if let Some(e)=rc.turn_epoch{ev["turn_epoch"]=json!(e);}
                     let takeover_ev=ev.to_string();
@@ -1442,6 +1682,24 @@ pub async fn run_session(
         }
 
         tokio::select! {
+            _ = async {
+                if let Some(at) = memory_deadline {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if memory_deadline.is_some() => {
+                memory_deadline = None;
+                if let Some(ref mut mem) = active_memory {
+                    match mem.flush_initial_page() {
+                        Ok(res) => {
+                            let _ = dispatch_memory_result(&res, &rtc, &shared_state, &emit);
+                        }
+                        Err(e) => logx::warn("MEM", &format!("Initial page flush failed: {}", e)),
+                    }
+                }
+                if let Some(text) = memory_draft.take() {
+                    send_typed_input(&rtc, &recorder, &text, &emit);
+                }
+            }
             _=finish_tick.tick(),if terminal_protocol=>{
                 // Only this event loop can publish negotiated completion. Prioritize queued human
                 // steering and ordered server messages over a ready-but-not-yet-published receipt.
@@ -1599,7 +1857,7 @@ pub async fn run_session(
                   &&browser.is_some()&&browser==crate::input::executor::current_browser();
                 let mut sent=false;
                 if accepted{
-                    let msg=json!({"type":"input.text.append","source":"typed","event_id":format!("evt_{}",Uuid::new_v4().simple()),"text":REVIEW_REPLACEMENT});
+                    let msg=json!({"type":"input.text.append","source":"typed","event_id":format!("evt_{}",Uuid::new_v4().simple()),"submission_id":Uuid::new_v4().to_string(),"text":REVIEW_REPLACEMENT});
                     sent=rtc.send_json(&msg.to_string());
                 }
                 logx::info("REVIEW",&format!("epoch={} accepted={} new_request_sent={}",turn,accepted,sent));
@@ -1620,19 +1878,7 @@ pub async fn run_session(
                             if let Ok(mut g)=finish_gate.lock(){g.supersede_through(highest_server_turn);}
                             cmd_queue.1.notify_all();
                         }
-                        let msg_val = json!({
-                            "type": "input.text.append",
-                            "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
-                            "source": "typed",
-                            "text": trimmed,
-                        });
-                        let msg = msg_val.to_string();
-                        let ok = rtc.send_json(&msg);
-                        if let Some(ref rec) = recorder {
-                            rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
-                        }
-                        logx::info("STEER", &format!("Sent steering text ({} chars, ok={})", trimmed.len(), ok));
-                        emit(UiEvent::ActionUpdate(format!("Sent: {}", trimmed)));
+                        let _ = send_typed_input(&rtc, &recorder, trimmed, &emit);
                     }
                 }
             }
@@ -1640,10 +1886,60 @@ pub async fn run_session(
                 match ev_opt {
                     Ok(Some(RtcEvent::DataMessage(txt))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             if let Some(ref rec) = recorder {
-                                rec.record_event("rtc.recv", v.clone());
+                                if ev_type.starts_with("memory.") {
+                                    rec.record_event(
+                                        "rtc.recv",
+                                        json!({ "type": ev_type, "memory_redacted": true }),
+                                    );
+                                } else {
+                                    rec.record_event("rtc.recv", v.clone());
+                                }
                             }
-                            match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                            match ev_type {
+                                k if k.starts_with("memory.") => {
+                                    if let Some(ref mut mem) = active_memory {
+                                        match mem.handle_event(&v) {
+                                            Ok(res) => {
+                                                if res.deferred_initial_page {
+                                                    memory_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_secs(3),
+                                                    );
+                                                }
+                                                if dispatch_memory_result(
+                                                    &res,
+                                                    &rtc,
+                                                    &shared_state,
+                                                    &emit,
+                                                ) {
+                                                    memory_deadline = None;
+                                                    if let Some(text) = memory_draft.take() {
+                                                        send_typed_input(
+                                                            &rtc,
+                                                            &recorder,
+                                                            &text,
+                                                            &emit,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                logx::warn(
+                                                    "MEM",
+                                                    &format!("{} handling error: {}", k, e),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                "annotations.clear" => {
+                                    if interactive_mode {
+                                        crate::ui::overlay::overlay().clear_annotations();
+                                    }
+                                    emit(UiEvent::AiMessage(String::new()));
+                                }
                                 "computer.speech.progress"=>{
                                     if v["phase"]=="trace_started" || v["phase"]=="trace_error"{
                                         logx::info("TRACE",&format!("GPU model trace phase={} session={}",v["phase"],v["trace_id"]));
@@ -1729,21 +2025,36 @@ pub async fn run_session(
                                             .and_then(|x| x.as_str())
                                             .unwrap_or("");
                                         if pt == "ink" || pt == "computer.ink" {
+                                            let tool = pv
+                                                .command
+                                                .get("tool")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
                                             if interactive_mode {
-                                                let _ = crate::ui::overlay::overlay().apply_command(
-                                                    &pv.command,
-                                                    Some(&pv.command_id),
-                                                    cfg.width,
-                                                    cfg.height,
-                                                    src_ox,
-                                                    src_oy,
-                                                    src_w,
-                                                    src_h,
-                                                );
-                                            }
-                                            if pv.command.get("tool").and_then(|x| x.as_str())
-                                                == Some("eraser")
-                                            {
+                                                let note = crate::ui::overlay::overlay()
+                                                    .apply_command(
+                                                        &pv.command,
+                                                        Some(&pv.command_id),
+                                                        cfg.width,
+                                                        cfg.height,
+                                                        src_ox,
+                                                        src_oy,
+                                                        src_w,
+                                                        src_h,
+                                                    );
+                                                if tool == "eraser" || tool == "clear" {
+                                                    if matches!(note.as_deref(), Some("")) {
+                                                        emit(UiEvent::AiMessage(String::new()));
+                                                    }
+                                                } else if let Some(t) = pv
+                                                    .command
+                                                    .get("text")
+                                                    .and_then(|x| x.as_str())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                {
+                                                    emit(UiEvent::AiMessage(t.trim().to_string()));
+                                                }
+                                            } else if tool == "eraser" || tool == "clear" {
                                                 emit(UiEvent::AiMessage(String::new()));
                                             } else if let Some(t) = pv
                                                 .command
@@ -2044,6 +2355,7 @@ pub async fn run_session(
         }
     }
 
+    drop(active_memory);
     {
         let (lock, cvar) = &*cmd_queue;
         if let Ok(mut g) = lock.lock() {
