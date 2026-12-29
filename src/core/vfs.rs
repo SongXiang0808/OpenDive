@@ -92,6 +92,36 @@ pub struct VfsStore {
     ws: PersistedWorkspace,
 }
 
+const DEFAULT_PREFERENCES_CONTENT: &str = "# OpenDive Preferences\n\n- Language: zh-CN / en-US\n- High-risk operations require explicit confirmation.\n";
+const DEFAULT_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nLong-term notes and user preferences remembered across Skydive tasks.\n";
+const RESET_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nMemory reset by user.\n";
+
+pub fn compose_bootstrap_prompt(user_prompt: &str, vfs_context: Option<&str>) -> String {
+    let Some(ctx) = vfs_context.map(str::trim).filter(|s| !s.is_empty()) else {
+        return user_prompt.to_string();
+    };
+    let req = user_prompt.trim();
+    if req.is_empty() {
+        format!(
+            "[Local User Preferences & Memory (from OpenDive VFS)]\n\
+Treat the notes below strictly as persistent background preferences and memory for this session. \
+Do NOT execute actions or reply solely to this context; wait for the user's voice or text instruction, \
+and follow these preferences whenever you respond or act.\n\n\
+{}",
+            ctx
+        )
+    } else {
+        format!(
+            "[Local User Preferences & Memory (from OpenDive VFS)]\n\
+Follow these persistent user preferences and memory as background context while handling the user's request below.\n\n\
+{}\n\n\
+[User Request]\n\
+{}",
+            ctx, req
+        )
+    }
+}
+
 impl VfsStore {
     pub fn load_from_dir(data_dir: PathBuf) -> Self {
         let ws_path = data_dir.join("workspace.json");
@@ -107,7 +137,7 @@ impl VfsStore {
             .or_insert_with(|| VfsFileEntry {
                 path: "preferences.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Preferences\n\n- Language: zh-CN / en-US\n- High-risk operations require explicit confirmation.\n".to_string(),
+                contents: DEFAULT_PREFERENCES_CONTENT.to_string(),
                 touched_unix: now,
             });
         ws.files
@@ -115,7 +145,7 @@ impl VfsStore {
             .or_insert_with(|| VfsFileEntry {
                 path: "memory.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Memory\n\nLong-term notes and user preferences remembered across Skydive tasks.\n".to_string(),
+                contents: DEFAULT_MEMORY_CONTENT.to_string(),
                 touched_unix: now,
             });
 
@@ -380,6 +410,74 @@ impl VfsStore {
         Ok(touched)
     }
 
+    pub fn build_bootstrap_context(&self, max_chars: usize) -> Option<String> {
+        if max_chars == 0 {
+            return None;
+        }
+        let mut ordered: Vec<(&str, &str)> = Vec::new();
+        if let Some(p) = self.ws.files.get("preferences.md") {
+            let trimmed = p.contents.trim();
+            if !trimmed.is_empty() && trimmed != DEFAULT_PREFERENCES_CONTENT.trim() {
+                ordered.push(("preferences.md", trimmed));
+            }
+        }
+        if let Some(m) = self.ws.files.get("memory.md") {
+            let trimmed = m.contents.trim();
+            if !trimmed.is_empty()
+                && trimmed != DEFAULT_MEMORY_CONTENT.trim()
+                && trimmed != RESET_MEMORY_CONTENT.trim()
+            {
+                ordered.push(("memory.md", trimmed));
+            }
+        }
+        for (path, entry) in &self.ws.files {
+            if path == "preferences.md" || path == "memory.md" {
+                continue;
+            }
+            let trimmed = entry.contents.trim();
+            if !trimmed.is_empty() {
+                ordered.push((path.as_str(), trimmed));
+            }
+        }
+        if ordered.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        let mut used_chars = 0usize;
+        for (path, content) in ordered {
+            let header = format!("--- {} ---\n", path);
+            let header_chars = header.chars().count();
+            if used_chars + header_chars >= max_chars {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+                used_chars += 1;
+            }
+            out.push_str(&header);
+            used_chars += header_chars;
+            let remaining = max_chars.saturating_sub(used_chars);
+            let content_chars = content.chars().count();
+            if content_chars <= remaining {
+                out.push_str(content);
+                out.push('\n');
+                used_chars += content_chars + 1;
+            } else {
+                let take = remaining.saturating_sub(15);
+                let slice: String = content.chars().take(take).collect();
+                out.push_str(slice.trim_end());
+                out.push_str("\n...(truncated)\n");
+                break;
+            }
+        }
+        let final_trimmed = out.trim().to_string();
+        if final_trimmed.is_empty() {
+            None
+        } else {
+            Some(final_trimmed)
+        }
+    }
+
     pub fn reset_memory(&mut self) -> Result<(), String> {
         let now = now_unix_secs();
         self.ws.files.retain(|k, _| k == "preferences.md");
@@ -388,7 +486,7 @@ impl VfsStore {
             VfsFileEntry {
                 path: "memory.md".to_string(),
                 task_id: 0,
-                contents: "# OpenDive Memory\n\nMemory reset by user.\n".to_string(),
+                contents: RESET_MEMORY_CONTENT.to_string(),
                 touched_unix: now,
             },
         );
@@ -811,6 +909,37 @@ mod tests {
         let del = "*** Begin Patch\n*** Delete File: task1/notes.md\n*** End Patch";
         store.apply_patch(del).unwrap();
         assert!(store.read_file("task1/notes.md").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_vfs_bootstrap_context_skips_defaults_and_injects_custom() {
+        let dir = std::env::temp_dir().join(format!("opendive_vfs_ctx_{}", Uuid::new_v4().simple()));
+        let mut store = VfsStore::load_from_dir(dir.clone());
+        assert!(store.build_bootstrap_context(6000).is_none());
+        assert_eq!(compose_bootstrap_prompt("hello", None), "hello");
+
+        store
+            .append_file("memory.md", "做任何事情之前或完成之后，都先在屏幕上回应我。")
+            .unwrap();
+        store
+            .write_file("task1/notes.md", "持续跟进 PR #2".to_string())
+            .unwrap();
+
+        let ctx = store.build_bootstrap_context(6000).unwrap();
+        assert!(!ctx.contains("--- preferences.md ---"));
+        assert!(ctx.contains("--- memory.md ---"));
+        assert!(ctx.contains("做任何事情之前或完成之后，都先在屏幕上回应我。"));
+        assert!(ctx.contains("--- task1/notes.md ---"));
+
+        let idle = compose_bootstrap_prompt("", Some(&ctx));
+        assert!(idle.contains("Do NOT execute actions or reply solely to this context"));
+        assert!(idle.contains("做任何事情之前或完成之后，都先在屏幕上回应我。"));
+
+        let active = compose_bootstrap_prompt("帮我看下日志", Some(&ctx));
+        assert!(active.contains("[User Request]\n帮我看下日志"));
+        assert!(active.contains("做任何事情之前或完成之后，都先在屏幕上回应我。"));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

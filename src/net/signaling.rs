@@ -566,6 +566,82 @@ pub async fn exchange_offer_custom_url(
     Err(SignalingError::Other(last_err))
 }
 
+fn build_official_vfs_tools() -> Value {
+    json!([
+        {
+            "type": "function",
+            "name": "vfs_list",
+            "description": "List files in the user's local persistent VFS memory and task notes (such as preferences.md, memory.md, task1/notes.md).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "Optional directory prefix filter, e.g. 'task1'."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "type": "function",
+            "name": "vfs_read",
+            "description": "Read a file from the user's local persistent VFS (e.g. memory.md, preferences.md, task1/notes.md).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative VFS path such as memory.md or task1/notes.md."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "type": "function",
+            "name": "vfs_write",
+            "description": "Create or overwrite a file in the user's local persistent VFS. Use this to record ongoing or unfinished tasks in task<N>/notes.md and user preferences/habits in memory.md or preferences.md so future sessions remember them.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative VFS path such as memory.md, preferences.md, or task1/notes.md."
+                    },
+                    "contents": {
+                        "type": "string",
+                        "description": "Full UTF-8 text content to write."
+                    }
+                },
+                "required": ["path", "contents"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "type": "function",
+            "name": "vfs_append",
+            "description": "Append a note, habit, or task update to a local persistent VFS file such as memory.md or task1/notes.md.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative VFS path such as memory.md or task1/notes.md."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text line or markdown section to append."
+                    }
+                },
+                "required": ["path", "text"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
 pub async fn exchange_offer(
     auth: &CodexAuth,
     prompt: &str,
@@ -574,7 +650,10 @@ pub async fn exchange_offer(
     reasoning: &str,
     proxy_override: Option<&str>,
 ) -> Result<SignalingAnswer, SignalingError> {
-    let payload = build_bootstrap_payload(prompt, offer_sdp, model, reasoning);
+    let mut payload = build_bootstrap_payload(prompt, offer_sdp, model, reasoning);
+    if let Some(sess) = payload.get_mut("session").and_then(|s| s.as_object_mut()) {
+        sess.insert("tools".to_string(), build_official_vfs_tools());
+    }
     let routes = build_route_plan(proxy_override);
 
     let t0 = Instant::now();

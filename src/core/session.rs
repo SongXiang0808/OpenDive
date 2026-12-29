@@ -480,6 +480,26 @@ pub async fn run_session(
     }
 
     // Signaling: either custom native WebRTC `/realtime/sd` or OpenAI Codex multi-account pool
+    let vfs_ctx = if !is_custom_webrtc {
+        shared_state
+            .vfs
+            .lock()
+            .ok()
+            .and_then(|v| v.build_bootstrap_context(6000))
+    } else {
+        None
+    };
+    let bootstrap_prompt =
+        crate::core::vfs::compose_bootstrap_prompt(&cfg.prompt, vfs_ctx.as_deref());
+    if let Some(ref ctx) = vfs_ctx {
+        logx::info(
+            "VFS",
+            &format!(
+                "Injecting local VFS memory/preferences into session bootstrap ({} chars)",
+                ctx.chars().count()
+            ),
+        );
+    }
     let mut fresh_signaling_recovered=false;
     let (answer, active_acct_label) = if is_custom_webrtc {
         let ep = custom_rtc_ep.as_deref().unwrap_or_default();
@@ -527,7 +547,7 @@ pub async fn run_session(
         emit(UiEvent::Connecting("Connecting to Skydive…".to_string()));
         match signaling::exchange_offer(
             &fb,
-            &cfg.prompt,
+            &bootstrap_prompt,
             &offer_sdp,
             &cfg.model,
             &cfg.reasoning,
@@ -608,7 +628,7 @@ pub async fn run_session(
             let codex_auth = acct.to_codex_auth();
             match signaling::exchange_offer(
                 &codex_auth,
-                &cfg.prompt,
+                &bootstrap_prompt,
                 &offer_sdp,
                 &cfg.model,
                 &cfg.reasoning,
@@ -642,7 +662,7 @@ pub async fn run_session(
                                     }
                                     if let Ok(ans2) = signaling::exchange_offer(
                                         &acct.to_codex_auth(),
-                                        &cfg.prompt,
+                                        &bootstrap_prompt,
                                         &offer_sdp,
                                         &cfg.model,
                                         &cfg.reasoning,
@@ -800,11 +820,18 @@ pub async fn run_session(
                                 expected_protocol_ready=Some(ready);
                             }
                             session_created = true;
+                            let accepted_tools = v
+                                .get("session")
+                                .and_then(|s| s.get("tools"))
+                                .and_then(|t| t.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
                             logx::info(
                                 "RTC",
                                 &format!(
-                                    "session.created id={} (account={})",
+                                    "session.created id={} tools={} (account={})",
                                     session_id.as_deref().unwrap_or("?"),
+                                    accepted_tools,
                                     active_acct_label
                                 ),
                             );
@@ -1259,7 +1286,7 @@ pub async fn run_session(
                     shared_w.update_live_metrics(None, Some(outcome.summary.clone()));
                     let _ = ui_tx_w.send(UiEvent::ActionUpdate(outcome.summary.clone()));
                 }
-                if outcome.code == Some("user_takeover") {
+                if is_custom_webrtc && outcome.code == Some("user_takeover") {
                     let mut ev=json!({"type":"computer.user_takeover","command_id":rc.command_id,"reason":"human_mouse_moved","timestamp":now_ntp_ms()});
                     if let Some(e)=rc.turn_epoch{ev["turn_epoch"]=json!(e);}
                     let takeover_ev=ev.to_string();
@@ -1873,8 +1900,27 @@ pub async fn run_session(
                                         .or_else(|| v.get("tool"))
                                         .and_then(|x| x.as_str())
                                         .unwrap_or("");
-                                    let args = v.get("arguments").or_else(|| v.get("input")).unwrap_or(&v);
-                                    let res = shared_state.vfs.lock().unwrap().execute_tool_call(name, args);
+                                    let raw_args = v.get("arguments").or_else(|| v.get("input"));
+                                    let parsed_args: Value = match raw_args {
+                                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                            .unwrap_or_else(|_| json!({ "raw": s })),
+                                        Some(val) => val.clone(),
+                                        None => v.clone(),
+                                    };
+                                    let res = shared_state
+                                        .vfs
+                                        .lock()
+                                        .unwrap()
+                                        .execute_tool_call(name, &parsed_args);
+                                    logx::info(
+                                        "TOOL",
+                                        &format!(
+                                            "{}(call_id={}) -> {}",
+                                            name,
+                                            call_id,
+                                            if res.is_ok() { "succeeded" } else { "failed" }
+                                        ),
+                                    );
                                     let reply = match res {
                                         Ok(output) => json!({
                                             "type": "tool.result.submit",
@@ -1893,7 +1939,10 @@ pub async fn run_session(
                                             "error": err,
                                         }),
                                     };
-                                    let _ = rtc.send_json(&reply.to_string());
+                                    let ok = rtc.send_json(&reply.to_string());
+                                    if let Some(ref rec) = recorder {
+                                        rec.record_event("rtc.send", json!({ "ok": ok, "payload": reply }));
+                                    }
                                 }
                                 "computer.safety.started" => {
                                     emit(UiEvent::SafetyChecking(true));
@@ -2030,7 +2079,13 @@ pub async fn run_session(
                                 "computer.inspect.started" => {
                                     logx::info("RTC", "computer.inspect.started");
                                 }
-                                _ => {}
+                                "input.accepted" => {}
+                                other => {
+                                    if !other.is_empty() {
+                                        let preview: String = txt.chars().take(240).collect();
+                                        logx::info("RTC", &format!("Unhandled event type={}: {}", other, preview));
+                                    }
+                                }
                             }
                         }
                     }
