@@ -61,16 +61,13 @@ pub fn ensure_apple_fonts_loaded() -> &'static str {
             }
         }
 
-        // Prefer true Apple PingFang SC if installed, otherwise SIL OFL open-source Noto Sans SC
-        // (思源黑体) / Source Han Sans SC / HarmonyOS Sans SC / MiSans / LXGW Neo XiHei.
+        // Match official Windows `Skydive.exe` (WinUI 3 + DirectWrite `"Segoe UI"`):
+        // Windows links `"Segoe UI"` directly to `"Microsoft YaHei UI"` for CJK glyphs.
         let candidates = [
-            "PingFang SC",
-            "Noto Sans SC",
-            "Source Han Sans SC",
-            "HarmonyOS Sans SC",
-            "MiSans",
-            "LXGW Neo XiHei",
             "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "Noto Sans SC",
+            "PingFang SC",
         ];
         let mut cjk_reg = "Microsoft YaHei UI";
         for cand in candidates {
@@ -1627,9 +1624,18 @@ fn create_cjk_companion_font(px_height: f32, weight: i32) -> win32::HFONT {
 }
 
 /// Creates a Win32 font for single-HFONT native controls (EDIT / COMBOBOX / BUTTON)
-/// using our resolved open-source Apple-like CJK typeface (PingFang SC / Noto Sans SC).
+/// matching official Windows `Skydive.exe` (`"Segoe UI"` with native Windows FontLink to `"Microsoft YaHei UI"`).
 pub fn create_cjk_control_font(px_height: f32, weight: i32) -> win32::HFONT {
     let _ = ensure_apple_fonts_loaded();
+    if win32::font_family_exists("Segoe UI") {
+        let face = if weight >= win32::FW_SEMIBOLD && weight < win32::FW_BOLD && win32::font_family_exists("Segoe UI Semibold") {
+            "Segoe UI Semibold"
+        } else {
+            "Segoe UI"
+        };
+        let eff_w = if face == "Segoe UI Semibold" { win32::FW_NORMAL } else { weight };
+        return create_raw_font(face, px_height, eff_w);
+    }
     let info = FONT_SYSTEM.get().unwrap();
     if weight >= win32::FW_BOLD {
         create_raw_font(info.cjk_regular, px_height, win32::FW_BOLD)
@@ -1644,14 +1650,33 @@ pub fn create_cjk_control_font(px_height: f32, weight: i32) -> win32::HFONT {
     }
 }
 
-/// Creates an open-source Apple-like UI font:
-/// - Sans (`"Inter"`, `"SF Pro"`, `"Segoe UI"`, `"sans"`): bundled Inter v4.1 + paired CJK (Noto Sans SC / PingFang SC)
-/// - Mono (`"JetBrains Mono"`, `"SF Mono"`, `"Cascadia Mono"`, `"mono"`): bundled JetBrains Mono + paired CJK
+/// Creates a UI font aligned with official Windows `Skydive.exe`:
+/// - `"Segoe UI"` / `""` / `"sans"` / `"skydive"`: native `"Segoe UI"` + paired `"Microsoft YaHei UI"` CJK
+/// - `"Consolas"` / `"mono"`: native `"Consolas"` (`TaskNotes.xaml` / `Feedback.xaml`) + paired CJK
+/// - Explicit `"Inter"` / `"JetBrains Mono"` requests remain supported via bundled fonts.
 pub fn create_ui_font(face: &str, px_height: f32, weight: i32) -> win32::HFONT {
     let _ = ensure_apple_fonts_loaded();
     let lower = face.trim().to_ascii_lowercase();
     let (primary, attach_cjk) = match lower.as_str() {
-        "" | "sans" | "inter" | "sf pro" | "sf pro display" | "sf pro text" | "segoe ui" => {
+        "" | "sans" | "skydive" | "segoe ui" | "segoe ui variable" | "segoe ui variable text" => {
+            let h = if weight >= win32::FW_BOLD {
+                create_raw_font("Segoe UI", px_height, win32::FW_BOLD)
+            } else if weight >= win32::FW_SEMIBOLD && win32::font_family_exists("Segoe UI Semibold") {
+                create_raw_font("Segoe UI Semibold", px_height, win32::FW_NORMAL)
+            } else {
+                create_raw_font("Segoe UI", px_height, weight)
+            };
+            (h, true)
+        }
+        "consolas" | "mono" | "cascadia mono" => {
+            let fam = if win32::font_family_exists("Consolas") {
+                "Consolas"
+            } else {
+                "JetBrains Mono"
+            };
+            (create_raw_font(fam, px_height, weight), true)
+        }
+        "inter" | "sf pro" | "sf pro display" | "sf pro text" => {
             let h = if weight >= win32::FW_BOLD {
                 create_raw_font("Inter", px_height, win32::FW_BOLD)
             } else if weight >= win32::FW_SEMIBOLD {
@@ -1663,7 +1688,7 @@ pub fn create_ui_font(face: &str, px_height: f32, weight: i32) -> win32::HFONT {
             };
             (h, true)
         }
-        "mono" | "jetbrains mono" | "sf mono" | "cascadia mono" => {
+        "jetbrains mono" | "sf mono" => {
             let h = if weight >= win32::FW_MEDIUM {
                 create_raw_font("JetBrains Mono Medium", px_height, win32::FW_NORMAL)
             } else {
@@ -1947,5 +1972,24 @@ mod tests {
         assert_eq!(u16::from_le_bytes([norm[22], norm[23]]), 2); // 2 channels
         assert_eq!(u32::from_le_bytes([norm[24], norm[25], norm[26], norm[27]]), 48_000);
         assert_eq!(&norm[44..], &pcm_samples);
+    }
+
+    #[test]
+    fn official_skydive_fonts_resolve_to_segoe_ui_yahei_and_consolas() {
+        let f_ui = create_ui_font("Segoe UI", 13.0, win32::FW_NORMAL);
+        let f_ctrl = create_cjk_control_font(13.0, win32::FW_NORMAL);
+        let f_mono = create_ui_font("Consolas", 14.0, win32::FW_NORMAL);
+        assert_eq!(win32::resolved_font_face(f_ui), "Segoe UI");
+        assert_eq!(win32::resolved_font_face(f_ctrl), "Segoe UI");
+        assert_eq!(win32::resolved_font_face(f_mono), "Consolas");
+        let cjk = paired_cjk_for(f_ui).expect("paired CJK font for Segoe UI");
+        assert!(
+            win32::resolved_font_face(cjk).contains("YaHei"),
+            "expected Microsoft YaHei UI CJK pairing, got {}",
+            win32::resolved_font_face(cjk)
+        );
+        delete_ui_font(f_ui);
+        delete_ui_font(f_ctrl);
+        delete_ui_font(f_mono);
     }
 }

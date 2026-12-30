@@ -2067,11 +2067,11 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
         PILL_HWND_RAW.store(hwnd as isize, Ordering::Release);
         EDIT_HWND_RAW.store(edit_hwnd as isize, Ordering::Release);
 
-        let edit_ctrl_font = create_cjk_control_font(13.5 * scale, win32::FW_NORMAL);
-        let edit_font = create_ui_font("Inter", 13.5 * scale, win32::FW_NORMAL);
-        let text_font = create_ui_font("Inter", 11.5 * scale, win32::FW_MEDIUM);
-        let badge_font = create_ui_font("Inter", 10.5 * scale, win32::FW_SEMIBOLD);
-        let btn_font = create_ui_font("Inter", 11.0 * scale, win32::FW_SEMIBOLD);
+        let edit_ctrl_font = create_cjk_control_font(13.0 * scale, win32::FW_NORMAL);
+        let edit_font = create_ui_font("Segoe UI", 13.0 * scale, win32::FW_NORMAL);
+        let text_font = create_ui_font("Segoe UI", 11.5 * scale, win32::FW_MEDIUM);
+        let badge_font = create_ui_font("Segoe UI", 10.5 * scale, win32::FW_SEMIBOLD);
+        let btn_font = create_ui_font("Segoe UI", 11.0 * scale, win32::FW_SEMIBOLD);
 
         win32::SendMessageW(edit_hwnd, win32::WM_SETFONT, edit_ctrl_font as usize, 1);
         let cue = win32::wide("Control computer");

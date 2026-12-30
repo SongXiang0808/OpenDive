@@ -707,11 +707,11 @@ pub fn save_review_modal_preview_png(
     win32::enable_dpi_awareness();
     let scale = 1.25f32;
     let pal = ThemePalette::resolve(theme_setting);
-    let font_title = create_ui_font("Inter", 16.0 * scale, win32::FW_BOLD);
-    let font_body = create_ui_font("Inter", 13.5 * scale, win32::FW_NORMAL);
-    let font_badge = create_ui_font("Inter", 11.5 * scale, win32::FW_SEMIBOLD);
-    let font_mono = create_ui_font("JetBrains Mono", 12.0 * scale, win32::FW_MEDIUM);
-    let font_btn = create_ui_font("Inter", 13.0 * scale, win32::FW_SEMIBOLD);
+    let font_title = create_ui_font("Segoe UI", 16.0 * scale, win32::FW_BOLD);
+    let font_body = create_ui_font("Segoe UI", 13.5 * scale, win32::FW_NORMAL);
+    let font_badge = create_ui_font("Segoe UI", 11.5 * scale, win32::FW_SEMIBOLD);
+    let font_mono = create_ui_font("Consolas", 12.0 * scale, win32::FW_NORMAL);
+    let font_btn = create_ui_font("Segoe UI", 13.0 * scale, win32::FW_SEMIBOLD);
 
     let (_body_h, logical_h) = compute_modal_layout(font_body, &review.detail, scale);
     let win_w = (MODAL_LOGICAL_W * scale).round() as i32;
@@ -766,11 +766,11 @@ fn run_review_modal_window(review: PendingReview, broker: Arc<ReviewBroker>, the
         let scale = (dpi as f32 / 96.0).clamp(1.0, 2.0);
         let pal = ThemePalette::resolve(theme_setting);
 
-        let font_title = create_ui_font("Inter", 16.0 * scale, win32::FW_BOLD);
-        let font_body = create_ui_font("Inter", 13.5 * scale, win32::FW_NORMAL);
-        let font_badge = create_ui_font("Inter", 11.5 * scale, win32::FW_SEMIBOLD);
-        let font_mono = create_ui_font("JetBrains Mono", 12.0 * scale, win32::FW_MEDIUM);
-        let font_btn = create_ui_font("Inter", 13.0 * scale, win32::FW_SEMIBOLD);
+        let font_title = create_ui_font("Segoe UI", 16.0 * scale, win32::FW_BOLD);
+        let font_body = create_ui_font("Segoe UI", 13.5 * scale, win32::FW_NORMAL);
+        let font_badge = create_ui_font("Segoe UI", 11.5 * scale, win32::FW_SEMIBOLD);
+        let font_mono = create_ui_font("Consolas", 12.0 * scale, win32::FW_NORMAL);
+        let font_btn = create_ui_font("Segoe UI", 13.0 * scale, win32::FW_SEMIBOLD);
 
         let (_body_h, logical_h) = compute_modal_layout(font_body, &review.detail, scale);
         let win_w = (MODAL_LOGICAL_W * scale).round() as i32;

@@ -1486,7 +1486,9 @@ impl D2dSurface {
         ellipsis: bool,
     ) -> Option<*mut c_void> {
         let family_w = win32::wide(&self.primary_font);
-        let locale_w = win32::wide("zh-CN");
+        // Empty locale matches official `Skydive.exe` (`IDWriteFactory::CreateTextFormat` with `L""`),
+        // letting DirectWrite map `"Segoe UI"` Latin + native `"Microsoft YaHei UI"` CJK fallback identically.
+        let locale_w = win32::wide("");
         let mut fmt: *mut c_void = ptr::null_mut();
         let f_fmt: unsafe extern "system" fn(
             *mut c_void,
@@ -1688,10 +1690,13 @@ impl D2dSurface {
     }
 }
 
+/// Matches official Windows `Skydive.exe` (`RasterInkLabelWindows.swift` + `Skydive.xaml`),
+/// which uses `"Segoe UI"` across all DirectWrite & WinUI surfaces (with automatic Windows
+/// `"Microsoft YaHei UI"` CJK fallback).
 fn pick_native_ui_font() -> String {
     for cand in [
-        "Segoe UI Variable Text",
         "Segoe UI",
+        "Segoe UI Variable Text",
         "Microsoft YaHei UI",
     ] {
         if win32::font_family_exists(cand) {

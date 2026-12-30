@@ -478,9 +478,9 @@ fn run_canvas_window(id: String) {
             drag_win: win32::POINT::default(),
             last_rev: 0,
             saved_flash: 0,
-            font_title: create_ui_font("Inter", 14.0, win32::FW_SEMIBOLD),
-            font_btn: create_ui_font("Inter", 12.0, win32::FW_SEMIBOLD),
-            font_label: create_ui_font("Inter", 16.0, win32::FW_NORMAL),
+            font_title: create_ui_font("Segoe UI", 14.0, win32::FW_SEMIBOLD),
+            font_btn: create_ui_font("Segoe UI", 12.0, win32::FW_SEMIBOLD),
+            font_label: create_ui_font("Segoe UI", 16.0, win32::FW_NORMAL),
             buf: Vec::new(),
         });
         st.render();

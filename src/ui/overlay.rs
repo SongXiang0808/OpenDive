@@ -3005,7 +3005,8 @@ fn render_label_card_d2d(
     let first = card.first()?;
     let (enter_a, _enter_s) = spring_entrance(first.age_s);
     let size = first.size;
-    let weight = if first.emphasized { 600u32 } else { 500u32 };
+    // Matches official `Skydive.exe` (`RasterInkLabelWindows`: 500 Medium normal, 700 Bold emphasized)
+    let weight = if first.emphasized { 700u32 } else { 500u32 };
     let max_text_w = (screen_w * 0.42).clamp(280.0, (screen_w - 64.0).max(280.0));
     let pad_x = (size * 0.56).clamp(12.0, 18.0);
     let pad_y = (size * 0.36).clamp(7.0, 12.0);

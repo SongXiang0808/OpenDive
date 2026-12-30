@@ -232,8 +232,8 @@ fn run_task_notes_loop(shared: Arc<SharedAppState>) {
         }
         NOTES_HWND.store(hwnd as isize, Ordering::Release);
 
-        let font_ui = create_cjk_control_font(14.0, win32::FW_NORMAL);
-        let font_mono = create_ui_font("JetBrains Mono", 13.5, win32::FW_NORMAL);
+        let font_ui = create_cjk_control_font(13.5, win32::FW_NORMAL);
+        let font_mono = create_ui_font("Consolas", 14.0, win32::FW_NORMAL);
         let bg_brush = win32::CreateSolidBrush(0x001E_1814);
 
         let mk = |c: &str, text: &str, style: u32, x: i32, y: i32, cw: i32, ch: i32, id: usize| {
