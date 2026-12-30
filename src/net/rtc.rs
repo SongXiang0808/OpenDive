@@ -80,9 +80,10 @@ unsafe extern "C" fn on_cb3(ctx: *mut c_void, ptr: *const u8, len: usize) {
     shared.emit(RtcEvent::DataMessage(text));
 }
 
-unsafe extern "C" fn on_cb4(_ctx: *mut c_void) {
-    logx::warn("RTC", "SkydiveRTC cb4 callback signaled");
-}
+/// `SkydiveRTC.dll` invokes `cb4` on WebRTC DataChannel `OnBufferedAmountChange`
+/// (fires once whenever queued SCTP messages finish draining). This is a normal
+/// transport notification rather than a warning or disconnect.
+unsafe extern "C" fn on_cb4(_ctx: *mut c_void) {}
 
 unsafe extern "C" fn on_cb5(ctx: *mut c_void, connected: bool) {
     if ctx.is_null() {

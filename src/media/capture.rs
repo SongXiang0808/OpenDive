@@ -969,6 +969,10 @@ fn peek_pipe_avail(handle: win32::HANDLE) -> u32 {
     }
 }
 
+fn official_ffmpeg_gop(fps: u32) -> u32 {
+    fps.clamp(1, 30)
+}
+
 pub struct CapturePipeline {
     stop_flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
@@ -1025,11 +1029,10 @@ impl CapturePipeline {
         rtc.configure_video(width, height);
 
         let fps_str = fps.max(1).to_string();
-        // 2.0s GOP (e.g. 16 frames @ 8fps) + VBV-capped CRF avoids blasting 165 KB IDR bursts
-        // twice per second on static dense UIs (spreadsheets/IDEs), preventing UDP/RTX congestion
-        // that can starve WebRTC SCTP DataChannel & Opus audio over proxies. Instant PLI recovery
-        // remains active below via `take_keyframe_request()`.
-        let gop_str = (fps.max(2) * 2).clamp(8, 32).to_string();
+        // 1.0s GOP (e.g. 8 frames @ 8fps) + VBV-capped CRF keeps bitrate bounded on static
+        // dense UIs while ensuring any real packet-loss PLI recovers cleanly on the next real
+        // encoder IDR within <=1s without replaying a stale cached IDR.
+        let gop_str = official_ffmpeg_gop(fps).to_string();
         let size_str = format!("{}x{}", width, height);
         let mut child = Command::new(&ffmpeg)
             .args([
@@ -1225,16 +1228,12 @@ impl CapturePipeline {
             let pipe_handle = stdout.as_raw_handle() as win32::HANDLE;
             let mut buf = Vec::with_capacity(131_072);
             let mut chunk = vec![0u8; 65_536];
-            let mut last_idr: Option<(Vec<u8>, Vec<u8>)> = None;
             let mut fallback_seq: u64 = 0;
 
             let mut push_one_au = |au_bytes: &[u8]| {
                 let (hdr, body, is_idr) = split_sps_pps_and_slice(au_bytes);
                 if body.is_empty() {
                     return;
-                }
-                if is_idr && !hdr.is_empty() {
-                    last_idr = Some((hdr.clone(), body.clone()));
                 }
                 let meta = meta_rd
                     .lock()
@@ -1253,22 +1252,13 @@ impl CapturePipeline {
                         }
                     });
 
-                // Clear legacy inspect flag without EVER replaying a stale pre-action IDR!
+                // Clear legacy inspect flag without replaying a stale cached IDR!
                 let _ = force_keyframe.swap(false, Ordering::SeqCst);
-                let need_pli = rtc.take_keyframe_request();
-                if need_pli {
+                // Track server PLI requests for telemetry only; never inject a stale cached IDR
+                // ahead of a live P-frame (mismatched frame_num/DPB triggers a 1.0s PLI storm).
+                // With a 1.0s GOP (`official_ffmpeg_gop`), the next real encoder IDR recovers cleanly.
+                if rtc.take_keyframe_request() {
                     pr.fetch_add(1, Ordering::Relaxed);
-                    // Only on genuine WebRTC packet-loss PLI when current AU is a P-frame,
-                    // send cached SPS/PPS+IDR recovery header WITHOUT dropping the live frame!
-                    if !is_idr && !rtc.is_rust() {
-                        if let Some((ref lhdr, ref lbody)) = last_idr {
-                            rtc.push_video(lhdr, lbody, width, height, true);
-                            if let Some(ref rec) = recorder {
-                                rec.record_video_au(lhdr, lbody, width, height, true, true);
-                            }
-                            kp.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
                 }
 
                 if rtc.is_rust() {
@@ -1877,6 +1867,14 @@ mod tests {
         assert_eq!(rep.fence_rel_ms, 125);
         assert_eq!(rep.screen_mad, 0.0);
         assert_eq!(rep.tile_max_mad, 0.0);
+    }
+
+    #[test]
+    fn test_official_ffmpeg_gop_is_one_second_bounded() {
+        assert_eq!(official_ffmpeg_gop(0), 1);
+        assert_eq!(official_ffmpeg_gop(8), 8);
+        assert_eq!(official_ffmpeg_gop(15), 15);
+        assert_eq!(official_ffmpeg_gop(60), 30);
     }
 }
 
