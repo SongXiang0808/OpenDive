@@ -225,6 +225,21 @@ fn audio_observability_ready_ack_exact_diagnostic_only(){
   let mut bad=v.clone();bad[k]=other;assert!(!ready_ack_matches(&q,&bad));
  }
 }
+fn legacy_finish_should_disconnect(terminal_kind: &str, interactive_mode: bool) -> bool {
+    !interactive_mode || terminal_kind.ends_with("hangup")
+}
+
+#[cfg(test)]
+#[test]
+fn test_legacy_finish_keeps_interactive_session_open_on_stop() {
+    assert!(!legacy_finish_should_disconnect("stop", true));
+    assert!(!legacy_finish_should_disconnect("task.finish", true));
+    assert!(!legacy_finish_should_disconnect("done", true));
+    assert!(legacy_finish_should_disconnect("hangup", true));
+    assert!(legacy_finish_should_disconnect("stop", false));
+    assert!(legacy_finish_should_disconnect("hangup", false));
+}
+
 fn prepare_official_offer(
     codex_auth: &auth::CodexAuth,
     data_dir: &std::path::Path,
@@ -1554,8 +1569,7 @@ pub async fn run_session(
                     continue;
                 }
                 if outcome.finish&&!executor.is_interrupted()&&!exact_terminal {
-                    let raw_t=terminal_kind;
-                    legacy_finish=Some(raw_t.ends_with("hangup")||raw_t.ends_with("stop"));
+                    legacy_finish=Some(legacy_finish_should_disconnect(terminal_kind,interactive_mode));
                 }
             }
             if !results.is_empty() {
@@ -1573,11 +1587,14 @@ pub async fn run_session(
                     let accepted=results.iter().any(|r|r.command_id==k.id&&r.turn_epoch==Some(k.epoch)&&r.status=="succeeded");
                     if let Ok(mut g)=finish_gate_w.lock(){g.mark_sent(k,ok&&accepted&&!executor.is_interrupted());}
                 }
-                if let Some(hard)=legacy_finish{
+                if let Some(should_disconnect)=legacy_finish{
                     if ok&&!batch_aborted&&!executor.is_interrupted(){
-                        let _=ui_tx_w.send(UiEvent::AiMessage("Done".to_owned()));
-                        if !interactive_mode||hard{exec_fin_w.store(true,Ordering::SeqCst);}
-                        else{let _=ui_tx_w.send(UiEvent::ActionUpdate("✓ 完成，等待下一条语音/文字指令".to_owned()));}
+                        if should_disconnect{
+                            let _=ui_tx_w.send(UiEvent::AiMessage("Done".to_owned()));
+                            exec_fin_w.store(true,Ordering::SeqCst);
+                        }else{
+                            let _=ui_tx_w.send(UiEvent::ActionUpdate("✓ 完成，等待下一条语音/文字指令".to_owned()));
+                        }
                     }else{let _=ui_tx_w.send(UiEvent::ActionUpdate("任务结束回执未送达或已取消，未确认完成".to_owned()));}
                 }
                 if let Some(ref rec) = rec_exec {
