@@ -871,6 +871,13 @@
           <label class="check-row"><input id="set-ann-capture" type="checkbox" checked> 允许标注叠加层进入推流画面（对齐官方 <code>WDA_NONE</code> 自检机制）</label>
           <label class="check-row"><input id="set-task-memory" type="checkbox" checked> 启用官方原生任务记忆协议（<code>Task Memory</code>；关闭后仍保留本地 <code>memory.md</code> / <code>preferences.md</code> 注入）</label>
           <label class="check-row"><input id="set-share-official-db" type="checkbox"> 双向共用原生 Skydive 任务库（<code>~/.codex/skydive/tasks/.../primary.sqlite3</code>，自动绑定当前主账号并首次自动备份）</label>
+          <div style="margin-block-start:12px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--surface-2);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div>
+              <div style="font-size:12.5px;font-weight:700">管理员权限 (Windows UIPI) <span id="elev-badge" class="badge" style="margin-inline-start:6px">检测中…</span></div>
+              <div id="elev-desc" style="font-size:11.5px;color:var(--muted);margin-block-start:3px">操作以管理员身份运行的软件时，Windows 权限隔离要求 OpenDive 也以管理员权限运行。</div>
+            </div>
+            <button type="button" id="btn-relaunch-admin" class="sm" data-ui-action="relaunch_elevated">以管理员身份重启</button>
+          </div>
           <div class="row"><button type="button" class="primary btn-save-all">保存全部配置</button></div>
         </div>
 
@@ -1602,6 +1609,14 @@
         renderTaskMemory(lastTaskMemorySummary, d.settings?.task_memory_enabled);
         renderCanvasesAndAnn(d.canvases, d.annotations);
         renderFeedbackAndSessions(d.recent_sessions, d.feedback);
+        const elev = !!d.is_elevated;
+        const eb = $('elev-badge');
+        const ebtn = $('btn-relaunch-admin');
+        if (eb && ebtn) {
+          eb.textContent = elev ? '已以管理员运行' : '普通权限';
+          eb.className = 'badge ' + (elev ? 'ok' : 'warn');
+          ebtn.style.display = elev ? 'none' : 'inline-flex';
+        }
         if (updateForm) applySettingsToForm(d.settings);
       } catch (e) { /* keep silent on background poll */ }
     }

@@ -20,9 +20,22 @@ pub async fn start_panel_server(
     state: Arc<SharedAppState>,
     preferred_port: u16,
 ) -> Result<String, String> {
-    let listener = match TcpListener::bind(("127.0.0.1", preferred_port)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(("127.0.0.1", 0))
+    let mut bound = None;
+    for attempt in 0..12 {
+        match TcpListener::bind(("127.0.0.1", preferred_port)).await {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 11 => {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    let listener = match bound {
+        Some(l) => l,
+        None => TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| format!("Failed binding local management server: {}", e))?,
     };
@@ -418,6 +431,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                 json!({
                     "panel_url": panel_url,
                     "data_dir": store.data_dir().to_string_lossy(),
+                    "is_elevated": crate::platform::win32::is_current_process_elevated(),
                     "live": live,
                     "settings": store.settings(),
                     "accounts": store.list_public(),

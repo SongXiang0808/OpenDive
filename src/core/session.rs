@@ -40,6 +40,7 @@ pub enum UiEvent {
     ActionUpdate(String),
     AiMessage(String),
     StallWarning(Option<String>),
+    ElevationNeeded(Option<String>),
     AutoReconnect(String),
     TerminalNotice{message:String,received:Arc<AtomicBool>},
     Stats {
@@ -1810,6 +1811,44 @@ pub async fn run_session(
                             "timestamp_ntp_ms": ts,
                         }),
                     );
+                }
+                if outcome.code == Some("elevated_window") {
+                    let fg_exe = outcome
+                        .output
+                        .as_ref()
+                        .and_then(|o| o.get("foreground_exe"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("管理员软件");
+                    let _ = ui_tx_w.send(UiEvent::ElevationNeeded(Some(format!(
+                        "管理员窗口 ({}) 受系统隔离 · 点「提权重启」即可操控",
+                        fg_exe
+                    ))));
+                } else if outcome.status == "succeeded" {
+                    let ctype_norm = rc
+                        .command
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim_start_matches("computer.");
+                    if matches!(
+                        ctype_norm,
+                        "move"
+                            | "click"
+                            | "double_click"
+                            | "right_click"
+                            | "middle_click"
+                            | "drag"
+                            | "scroll"
+                            | "text"
+                            | "type"
+                            | "press"
+                            | "key"
+                            | "hotkey"
+                            | "keys"
+                            | "hold"
+                    ) {
+                        let _ = ui_tx_w.send(UiEvent::ElevationNeeded(None));
+                    }
                 }
                 if outcome.finish{
                     // Outcome alone is not completion. Publish "Done" only after actual transport

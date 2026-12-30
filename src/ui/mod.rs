@@ -191,6 +191,7 @@ const CMD_OPEN_FEEDBACK: usize = 135;
 const CMD_OPEN_PANEL: usize = 136;
 const CMD_OPEN_LOGS: usize = 137;
 const CMD_TOGGLE_TASK_MEMORY: usize = 138;
+const CMD_RELAUNCH_ADMIN: usize = 139;
 const CMD_QUIT: usize = 199;
 
 #[derive(Clone, Debug)]
@@ -241,6 +242,8 @@ enum UiPhase {
         safety_blocked: Option<String>,
         stall_warning: Option<String>,
         stall_dismissed: bool,
+        elevation_warning: Option<String>,
+        elevation_dismissed: bool,
     },
     Finished(String),
     Error(String),
@@ -513,6 +516,7 @@ impl AppState {
                 safety_checking,
                 safety_blocked,
                 stall_warning,
+                elevation_warning,
                 ..
             } => {
                 if *safety_checking {
@@ -528,6 +532,14 @@ impl AppState {
                         NoticeStyle::SafetyBlocked,
                         blocked.clone(),
                         Some("审核"),
+                        true,
+                    ));
+                }
+                if let Some(ref elev) = elevation_warning {
+                    return Some((
+                        NoticeStyle::StallWarning,
+                        elev.clone(),
+                        Some("提权重启"),
                         true,
                     ));
                 }
@@ -752,6 +764,11 @@ impl AppState {
             sep();
             add(CMD_OPEN_PANEL, "打开 Web 管理控制台 (Settings)…", false);
             add(CMD_OPEN_LOGS, "查看本地脱敏诊断日志…", false);
+            if win32::is_current_process_elevated() {
+                add(CMD_RELAUNCH_ADMIN, "管理员权限运行中 (支持管理员窗口)", true);
+            } else {
+                add(CMD_RELAUNCH_ADMIN, "以管理员身份重启 (支持操控管理员窗口)…", false);
+            }
             sep();
             add(CMD_QUIT, "退出 OpenDive", false);
 
@@ -791,6 +808,7 @@ impl AppState {
                 CMD_OPEN_LOGS => {
                     let _ = Command::new("notepad.exe").arg(logx::log_path()).spawn();
                 }
+                CMD_RELAUNCH_ADMIN => self.on_relaunch_elevated(),
                 CMD_QUIT => {
                     win32::PostMessageW(self.hwnd, win32::WM_CLOSE, 0, 0);
                 }
@@ -959,6 +977,35 @@ impl AppState {
         self.start_session(String::new());
     }
 
+    fn on_relaunch_elevated(&mut self) {
+        if win32::is_current_process_elevated() {
+            logx::info("UI", "OpenDive is already running with Administrator privileges");
+            return;
+        }
+        logx::info(
+            "UI",
+            "Requesting Windows UAC elevation to relaunch OpenDive as Administrator",
+        );
+        self.stop_session_internal();
+        match win32::relaunch_as_administrator() {
+            Ok(()) => {
+                logx::info(
+                    "UI",
+                    "Elevated OpenDive instance launched; exiting non-elevated instance",
+                );
+                unsafe {
+                    win32::PostMessageW(self.hwnd, win32::WM_CLOSE, 0, 0);
+                }
+            }
+            Err(e) => {
+                logx::warn("UI", &format!("UAC elevation not completed: {}", e));
+                self.phase = UiPhase::Idle;
+                self.dirty = true;
+                self.render();
+            }
+        }
+    }
+
     fn on_auto_reconnect(&mut self, reason: String) {
         let now = std::time::Instant::now();
         while self
@@ -1038,6 +1085,7 @@ impl AppState {
                         self.on_action_button();
                     }
                 }
+                "relaunch_elevated" => self.on_relaunch_elevated(),
                 _ => {}
             }
         }
@@ -1067,6 +1115,8 @@ impl AppState {
                         safety_blocked: None,
                         stall_warning: None,
                         stall_dismissed: false,
+                        elevation_warning: None,
+                        elevation_dismissed: false,
                     };
                     if !was_live {
                         let sound = self
@@ -1151,6 +1201,30 @@ impl AppState {
                                 *stall_warning = None;
                                 *stall_dismissed = false;
                                 self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                UiEvent::ElevationNeeded(opt) => {
+                    if let UiPhase::Live {
+                        elevation_warning,
+                        elevation_dismissed,
+                        ..
+                    } = &mut self.phase
+                    {
+                        match opt {
+                            Some(msg) => {
+                                if !*elevation_dismissed {
+                                    *elevation_warning = Some(msg);
+                                    self.dirty = true;
+                                }
+                            }
+                            None => {
+                                if elevation_warning.is_some() || *elevation_dismissed {
+                                    *elevation_warning = None;
+                                    *elevation_dismissed = false;
+                                    self.dirty = true;
+                                }
                             }
                         }
                     }
@@ -2217,6 +2291,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     safety_blocked: None,
                     stall_warning: None,
                     stall_dismissed: false,
+                    elevation_warning: None,
+                    elevation_dismissed: false,
                 },
                 Some("safety") => UiPhase::Live {
                     status: "Live · Skydive".to_string(),
@@ -2228,6 +2304,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     safety_blocked: Some("高危删除操作需要人工审核，当前未执行".to_string()),
                     stall_warning: None,
                     stall_dismissed: false,
+                    elevation_warning: None,
+                    elevation_dismissed: false,
                 },
                 Some("checking") => UiPhase::Live {
                     status: "Live".to_string(),
@@ -2239,6 +2317,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     safety_blocked: None,
                     stall_warning: None,
                     stall_dismissed: false,
+                    elevation_warning: None,
+                    elevation_dismissed: false,
                 },
                 _ => UiPhase::Idle,
             }
@@ -2594,10 +2674,15 @@ unsafe extern "system" fn main_wnd_proc(
                             safety_blocked,
                             stall_warning,
                             stall_dismissed,
+                            elevation_warning,
+                            elevation_dismissed,
                             ..
                         } => {
                             if safety_blocked.is_some() {
                                 *safety_blocked = None;
+                            } else if elevation_warning.is_some() {
+                                *elevation_warning = None;
+                                *elevation_dismissed = true;
                             } else if stall_warning.is_some() {
                                 *stall_warning = None;
                                 *stall_dismissed = true;
@@ -2616,6 +2701,9 @@ unsafe extern "system" fn main_wnd_proc(
                     UiPhase::Live { safety_blocked: Some(_), .. } => {
                         st.on_open_panel();
                     }
+                    UiPhase::Live { elevation_warning: Some(_), .. } => {
+                        st.on_relaunch_elevated();
+                    }
                     UiPhase::Live { stall_warning: Some(_), .. } => {
                         st.on_reconnect_live();
                     }
@@ -2625,7 +2713,7 @@ unsafe extern "system" fn main_wnd_proc(
                     _ => {}
                 },
                 Hit::StatusBar => {
-                    if matches!(st.phase, UiPhase::Live { safety_blocked: None, stall_warning: None, .. }) {
+                    if matches!(st.phase, UiPhase::Live { safety_blocked: None, elevation_warning: None, stall_warning: None, .. }) {
                         popups::open_task_notes_window(st.shared.clone());
                     } else {
                         st.snap_anim = None;

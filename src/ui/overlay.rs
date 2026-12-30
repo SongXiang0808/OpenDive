@@ -2207,6 +2207,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             0
         }
+        0x0215 /* WM_CAPTURECHANGED */ => {
+            if let Ok(mut s) = ctrl.scene.lock() {
+                if s.drag_state.take().is_some() {
+                    s.revision = s.revision.wrapping_add(1);
+                }
+            }
+            0
+        }
         _ => win32::DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -2469,6 +2477,7 @@ fn render_overlay_scene_d2d(
     d2d.begin_draw()?;
 
     // Pass 1: Background highlighters, frosted platters, and vector highlight shapes
+    let mut non_label_items: Vec<(u64, &DrawPrimitive)> = Vec::new();
     for (uid, p, age_s) in timed {
         if matches!(
             p,
@@ -2479,9 +2488,7 @@ fn render_overlay_scene_d2d(
                 | DrawPrimitive::Arc { .. }
         ) {
             render_non_label_primitive_d2d(d2d, p, *age_s);
-            if let Some(target) = build_non_label_hit_target(*uid, p, w, h) {
-                hit_targets.push(target);
-            }
+            non_label_items.push((*uid, p));
         }
     }
 
@@ -2489,11 +2496,17 @@ fn render_overlay_scene_d2d(
     for (uid, p, age_s) in timed {
         if matches!(p, DrawPrimitive::Polyline { .. }) {
             render_non_label_primitive_d2d(d2d, p, *age_s);
-            if let Some(target) = build_non_label_hit_target(*uid, p, w, h) {
-                hit_targets.push(target);
-            }
+            non_label_items.push((*uid, p));
         }
     }
+
+    // Group spatially overlapping / adjacent shapes & pen strokes into unified draggable clusters
+    // so co-located circles, rectangles, squares, and multi-stroke pen drawings move & close together!
+    hit_targets.extend(group_non_label_primitives_into_targets(
+        &non_label_items,
+        w,
+        h,
+    ));
 
     // Pass 3: Official `RasterInkLabelWindows` grouped labels (left-anchored, adaptive backdrop, per-char reveal)
     let mut labels: Vec<LabelCardItem<'_>> = Vec::new();
@@ -2661,42 +2674,136 @@ fn render_overlay_scene_d2d(
     Ok(hit_targets)
 }
 
-fn build_non_label_hit_target(
-    uid: u64,
-    prim: &DrawPrimitive,
+const NON_LABEL_GROUP_PROXIMITY_PX: f32 = 18.0;
+
+/// Groups overlapping or spatially adjacent non-label annotations (circles, squares, rectangles,
+/// arcs, platters, and freehand pen/highlighter strokes) into connected components so shapes drawn
+/// at the same spot can be selected, dragged, and dismissed (`×`) together as one cohesive unit.
+/// Giant backdrop frames (`>= 65%` of screen area) stay standalone so they never swallow unrelated
+/// annotations across opposite corners of the display.
+fn group_non_label_primitives_into_targets(
+    items: &[(u64, &DrawPrimitive)],
     screen_w: f32,
     screen_h: f32,
-) -> Option<HitTarget> {
-    let (x0, y0, x1, y1) = prim.bounds();
-    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return None;
+) -> Vec<HitTarget> {
+    struct Entry<'a> {
+        uid: u64,
+        prim: &'a DrawPrimitive,
+        bounds: (f32, f32, f32, f32),
+        is_backdrop: bool,
     }
-    let pad = match prim {
-        DrawPrimitive::Platter { .. } | DrawPrimitive::Rect { .. } => 4.0,
-        _ => 10.0,
+    let screen_area = (screen_w * screen_h).max(1.0);
+    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(items.len());
+    for &(uid, prim) in items {
+        let (x0, y0, x1, y1) = prim.bounds();
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+        entries.push(Entry {
+            uid,
+            prim,
+            bounds: (x0, y0, x1, y1),
+            is_backdrop: area >= screen_area * 0.65,
+        });
+    }
+    let n = entries.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let rects_close = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), gap: f32| -> bool {
+        a.0 - gap <= b.2 && a.2 + gap >= b.0 && a.1 - gap <= b.3 && a.3 + gap >= b.1
     };
-    let rx = (x0 - pad).clamp(4.0, (screen_w - 28.0).max(4.0));
-    let ry = (y0 - pad).clamp(4.0, (screen_h - 28.0).max(4.0));
-    let rw = ((x1 - x0) + pad * 2.0).max(28.0);
-    let rh = ((y1 - y0) + pad * 2.0).max(28.0);
-    let close_r = 10.5f32;
-    let close_cx = (rx + rw - 2.0).clamp(close_r + 4.0, (screen_w - close_r - 4.0).max(close_r + 4.0));
-    let close_cy = (ry + 2.0).clamp(close_r + 4.0, (screen_h - close_r - 4.0).max(close_r + 4.0));
-    let is_light_chrome = match prim {
-        DrawPrimitive::Platter { tint, .. } => rgb_luma(tint.0, tint.1, tint.2) > 0.60,
-        _ => false,
-    };
-    Some(HitTarget {
-        key_uid: uid,
-        uids: vec![uid],
-        rect: (rx, ry, rw, rh),
-        close_cx,
-        close_cy,
-        close_r,
-        is_light_chrome,
-        is_label_card: false,
-        has_explicit_bg: false,
-    })
+
+    for i in 0..n {
+        if entries[i].is_backdrop {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if entries[j].is_backdrop {
+                continue;
+            }
+            if rects_close(entries[i].bounds, entries[j].bounds, NON_LABEL_GROUP_PROXIMITY_PX) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        if let Some((_, members)) = groups.iter_mut().find(|(root, _)| *root == r) {
+            members.push(i);
+        } else {
+            groups.push((r, vec![i]));
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (_, members) in groups {
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        let mut uids = Vec::with_capacity(members.len());
+        let mut key_uid = u64::MAX;
+        let mut is_light_chrome = false;
+        let mut pad = 4.0f32;
+        for idx in members {
+            let e = &entries[idx];
+            x0 = x0.min(e.bounds.0);
+            y0 = y0.min(e.bounds.1);
+            x1 = x1.max(e.bounds.2);
+            y1 = y1.max(e.bounds.3);
+            uids.push(e.uid);
+            key_uid = key_uid.min(e.uid);
+            if !matches!(e.prim, DrawPrimitive::Platter { .. } | DrawPrimitive::Rect { .. }) {
+                pad = pad.max(10.0);
+            }
+            if let DrawPrimitive::Platter { tint, .. } = e.prim {
+                if rgb_luma(tint.0, tint.1, tint.2) > 0.60 {
+                    is_light_chrome = true;
+                }
+            }
+        }
+        if uids.len() > 1 {
+            pad = pad.max(8.0);
+        }
+        let rx = (x0 - pad).clamp(4.0, (screen_w - 28.0).max(4.0));
+        let ry = (y0 - pad).clamp(4.0, (screen_h - 28.0).max(4.0));
+        let rw = ((x1 - x0) + pad * 2.0).max(28.0);
+        let rh = ((y1 - y0) + pad * 2.0).max(28.0);
+        let close_r = 10.5f32;
+        let close_cx =
+            (rx + rw - 2.0).clamp(close_r + 4.0, (screen_w - close_r - 4.0).max(close_r + 4.0));
+        let close_cy =
+            (ry + 2.0).clamp(close_r + 4.0, (screen_h - close_r - 4.0).max(close_r + 4.0));
+        out.push(HitTarget {
+            key_uid,
+            uids,
+            rect: (rx, ry, rw, rh),
+            close_cx,
+            close_cy,
+            close_r,
+            is_light_chrome,
+            is_label_card: false,
+            has_explicit_bg: false,
+        });
+    }
+    out
 }
 
 fn render_annotation_interaction_chrome(
@@ -2707,6 +2814,20 @@ fn render_annotation_interaction_chrome(
 ) {
     let (rx, ry, rw, rh) = target.rect;
     let radius = (if target.is_label_card { 13.0f32 } else { 10.0f32 }).min(rh * 0.45);
+    // For hollow shapes and pen strokes, paint a faint translucent interior grab surface while
+    // hovered/selected so `UpdateLayeredWindow` (`ULW_ALPHA`) keeps alpha > 0 across the entire
+    // bounding box — clicking anywhere inside the frame grabs & drags smoothly without falling through!
+    if !target.is_label_card {
+        let grab_alpha = if is_selected { 0.085 } else { 0.045 };
+        d2d.fill_rounded_rect(
+            rx,
+            ry,
+            rw,
+            rh,
+            radius,
+            ColorF::rgba(146, 199, 249, grab_alpha),
+        );
+    }
     if is_selected {
         d2d.draw_rounded_rect(
             rx - 2.5,
@@ -2786,6 +2907,10 @@ fn render_annotation_interaction_chrome(
 
 fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s: f32) {
     let (enter_a, enter_s) = spring_entrance(age_s);
+    // Imperceptible `alpha >= 2/255` hit-catch halo along thin strokes & hollow borders so Windows
+    // per-pixel `UpdateLayeredWindow` hit-testing ALWAYS wakes `WM_NCHITTEST` within ~10px of any
+    // freehand pen stroke, circle edge, arc, or hollow box without blocking clicks in hollow centers!
+    let hit_halo_col = ColorF::rgba(255, 255, 255, 0.008);
     match prim {
         DrawPrimitive::BgPolyline {
             points,
@@ -2794,6 +2919,7 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             ..
         } => {
             let prog = stroke_playback_progress(points, age_s);
+            d2d.draw_smooth_ink_stroke(points, hit_halo_col, (*width + 18.0).max(24.0), prog);
             d2d.draw_smooth_ink_stroke(
                 points,
                 ColorF::rgba(stroke.0, stroke.1, stroke.2, stroke.3.min(0.38)),
@@ -2808,6 +2934,7 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             ..
         } => {
             let prog = stroke_playback_progress(points, age_s);
+            d2d.draw_smooth_ink_stroke(points, hit_halo_col, (*width + 20.0).max(24.0), prog);
             // Soft subtle drop shadow under foreground ink for crisp contrast over any desktop
             let shadow_pts: Vec<(f32, f32)> =
                 points.iter().map(|&(x, y)| (x, y + 1.4)).collect();
@@ -2841,6 +2968,9 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             let ph = (y2 - y1).abs().max(2.0) * enter_s;
             let rx = cx - pw * 0.5;
             let ry = cy - ph * 0.5;
+            if fill.is_none() {
+                d2d.draw_rounded_rect(rx, ry, pw, ph, *radius, hit_halo_col, (*width + 20.0).max(24.0));
+            }
             if let Some((r, g, b, a)) = fill {
                 d2d.fill_rounded_rect(rx, ry, pw, ph, *radius, ColorF::rgba(*r, *g, *b, a * enter_a));
             }
@@ -2949,6 +3079,9 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             ..
         } => {
             let rr = (*r * enter_s).max(1.5);
+            if fill.is_none() {
+                d2d.draw_circle(*cx, *cy, rr, hit_halo_col, (*width + 20.0).max(24.0));
+            }
             if let Some((cr, cg, cb, a)) = fill {
                 d2d.fill_circle(*cx, *cy, rr, ColorF::rgba(*cr, *cg, *cb, a * enter_a));
             }
@@ -2976,6 +3109,7 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             let rr = (*r * enter_s).max(1.5);
             let s0 = start_deg.to_radians();
             let sweep = (end_deg - start_deg).to_radians();
+            d2d.draw_arc(*cx, *cy, rr, s0, sweep, hit_halo_col, (*width + 20.0).max(24.0));
             d2d.draw_arc(
                 *cx,
                 *cy,
@@ -3638,5 +3772,126 @@ mod tests {
             assert_eq!(s.primitives.len(), 1);
             assert!(matches!(s.primitives[0], DrawPrimitive::Rect { .. }));
         }
+    }
+
+    #[test]
+    fn single_pen_stroke_has_nonzero_hit_halo_and_drags_cleanly() {
+        let ctrl = OverlayController::new();
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"orange","size":3.0,"points":["200,200","360,200"]}),
+            Some("pen_single"), 1280, 720, 0, 0, 1280, 720,
+        );
+        let mut surf = D2dSurface::new(1280, 720).expect("d2d");
+        let timed: Vec<(u64, DrawPrimitive, f32)> = {
+            let mut s = ctrl.scene.lock().unwrap();
+            s.ensure_parallel_vecs(Instant::now());
+            s.primitives
+                .iter()
+                .zip(s.primitive_uids.iter())
+                .map(|(p, &u)| (u, p.clone(), 2.0))
+                .collect()
+        };
+        let targets = render_overlay_scene_d2d(&mut surf, &timed, None, false, None, None, None, None, &[])
+            .expect("render");
+        assert_eq!(targets.len(), 1);
+        let t = &targets[0];
+        assert_eq!(t.uids.len(), 1);
+
+        // Verify layered-window hit halo has alpha >= 1 at y=208 (8px off a 3px stroke!)
+        let px = surf.pixels()[208 * 1280 + 280];
+        let alpha = (px >> 24) & 0xFF;
+        assert!(
+            alpha >= 1,
+            "expected nonzero layered-window hit-catch alpha 8px off pen stroke, got {}",
+            alpha
+        );
+
+        let mut s = ctrl.scene.lock().unwrap();
+        s.hit_targets = targets.clone();
+        assert_eq!(s.hit_test_point(280.0, 208.0), OverlayHitResult::Body(t.key_uid));
+        assert!(s.translate_uids(&t.uids, 55.0, -30.0));
+        match &s.primitives[0] {
+            DrawPrimitive::Polyline { points, .. } => {
+                assert!((points[0].0 - 255.0).abs() < 0.1 && (points[0].1 - 170.0).abs() < 0.1);
+                assert!((points[1].0 - 415.0).abs() < 0.1 && (points[1].1 - 170.0).abs() < 0.1);
+            }
+            other => panic!("expected polyline, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn overlapping_shapes_and_strokes_move_and_close_as_one_group() {
+        let ctrl = OverlayController::new();
+        // 3 co-located shapes: circle + square + rectangle at ~(300, 300)
+        ctrl.apply_command_to_scene(
+            &json!({"type":"circle","cx":300,"cy":300,"r":48,"color":"cyan","width":3.0}),
+            Some("c1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"box","x1":260,"y1":260,"x2":340,"y2":340,"color":"yellow","width":3.0}),
+            Some("sq1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"rect","x1":240,"y1":280,"x2":380,"y2":350,"color":"orange","width":3.0}),
+            Some("rc1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        // Plus one unrelated distant circle at (950, 500)
+        ctrl.apply_command_to_scene(
+            &json!({"type":"circle","cx":950,"cy":500,"r":30,"color":"green","width":3.0}),
+            Some("c_far"), 1280, 720, 0, 0, 1280, 720,
+        );
+
+        let mut surf = D2dSurface::new(1280, 720).expect("d2d");
+        let timed: Vec<(u64, DrawPrimitive, f32)> = {
+            let mut s = ctrl.scene.lock().unwrap();
+            s.ensure_parallel_vecs(Instant::now());
+            s.primitives
+                .iter()
+                .zip(s.primitive_uids.iter())
+                .map(|(p, &u)| (u, p.clone(), 2.0))
+                .collect()
+        };
+        let targets = render_overlay_scene_d2d(&mut surf, &timed, None, false, None, None, None, None, &[])
+            .expect("render");
+        assert_eq!(targets.len(), 2, "3 overlapping shapes should merge into 1 group + 1 distant circle");
+        let cluster = targets.iter().find(|t| t.uids.len() == 3).expect("3-shape cluster").clone();
+
+        // Render again in hovered state -> hollow interior must have alpha >= 1 for effortless grabbing!
+        let _ = render_overlay_scene_d2d(
+            &mut surf,
+            &timed,
+            Some(cluster.key_uid),
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect("render hovered");
+        let center_alpha = (surf.pixels()[300 * 1280 + 300] >> 24) & 0xFF;
+        assert!(center_alpha >= 1, "hovered cluster interior must catch mouse clicks, got alpha={}", center_alpha);
+
+        let mut s = ctrl.scene.lock().unwrap();
+        s.hit_targets = targets;
+        assert!(s.translate_uids(&cluster.uids, 120.0, 60.0));
+        match (&s.primitives[0], &s.primitives[1], &s.primitives[2], &s.primitives[3]) {
+            (
+                DrawPrimitive::Circle { cx, cy, .. },
+                DrawPrimitive::Rect { x1: sx1, y1: sy1, .. },
+                DrawPrimitive::Rect { x1: rx1, y1: ry1, .. },
+                DrawPrimitive::Circle { cx: fx, cy: fy, .. },
+            ) => {
+                assert!((*cx - 420.0).abs() < 0.1 && (*cy - 360.0).abs() < 0.1);
+                assert!((*sx1 - 380.0).abs() < 0.1 && (*sy1 - 320.0).abs() < 0.1);
+                assert!((*rx1 - 360.0).abs() < 0.1 && (*ry1 - 340.0).abs() < 0.1);
+                // Distant circle stays completely untouched
+                assert!((*fx - 950.0).abs() < 0.1 && (*fy - 500.0).abs() < 0.1);
+            }
+            _ => panic!("unexpected primitive types"),
+        }
+        // Closing the group removes all 3 overlapping shapes while keeping the distant circle!
+        assert!(s.remove_uids(&cluster.uids));
+        assert_eq!(s.primitives.len(), 1);
     }
 }

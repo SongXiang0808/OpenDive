@@ -972,6 +972,7 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
@@ -1038,6 +1039,18 @@ extern "system" {
         lpcbData: *mut DWORD,
     ) -> LONG;
     pub fn RegCloseKey(hKey: HKEY) -> LONG;
+    pub fn OpenProcessToken(
+        ProcessHandle: HANDLE,
+        DesiredAccess: DWORD,
+        TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: DWORD,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "winmm")]
@@ -1159,6 +1172,163 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
             Ok(())
         } else {
             Err(format!("ShellExecuteW failed with code {}", res))
+        }
+    }
+}
+
+const TOKEN_QUERY: DWORD = 0x0008;
+const TOKEN_INFORMATION_ELEVATION: DWORD = 20;
+
+#[repr(C)]
+struct TokenElevationInfo {
+    token_is_elevated: DWORD,
+}
+
+/// Returns `true` if the current `opendive.exe` process holds an elevated Administrator token.
+/// Cached once because Windows process token elevation is immutable after process creation.
+pub fn is_current_process_elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok.is_null() {
+            return false;
+        }
+        let mut info = TokenElevationInfo {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: DWORD = 0;
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_INFORMATION_ELEVATION,
+            &mut info as *mut TokenElevationInfo as *mut c_void,
+            std::mem::size_of::<TokenElevationInfo>() as DWORD,
+            &mut ret_len,
+        );
+        CloseHandle(tok);
+        ok != 0 && info.token_is_elevated != 0
+    })
+}
+
+/// Returns `true` if `hwnd` belongs to an elevated (Administrator / higher-IL) Windows process
+/// that UIPI blocks a non-elevated caller from controlling via `SendInput` / `SetCursorPos`.
+pub fn is_window_elevated(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid: DWORD = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        if pid == GetCurrentProcessId() {
+            return is_current_process_elevated();
+        }
+        let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hp.is_null() {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // Medium-IL caller denied PROCESS_QUERY_LIMITED_INFORMATION on a live window's PID
+            // indicates a higher-privilege or protected process subject to UIPI.
+            return !is_current_process_elevated() && err == 5;
+        }
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(hp, TOKEN_QUERY, &mut tok) == 0 || tok.is_null() {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            CloseHandle(hp);
+            // On Windows, a non-elevated process calling OpenProcessToken(TOKEN_QUERY) on an
+            // elevated (High-IL) process receives ERROR_ACCESS_DENIED (5).
+            return !is_current_process_elevated() && err == 5;
+        }
+        let mut info = TokenElevationInfo {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: DWORD = 0;
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_INFORMATION_ELEVATION,
+            &mut info as *mut TokenElevationInfo as *mut c_void,
+            std::mem::size_of::<TokenElevationInfo>() as DWORD,
+            &mut ret_len,
+        );
+        CloseHandle(tok);
+        CloseHandle(hp);
+        ok != 0 && info.token_is_elevated != 0
+    }
+}
+
+fn quote_win_cli_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Relaunches the current `opendive.exe` with Administrator privileges via the standard
+/// Windows UAC consent prompt (`ShellExecuteW(..., "runas", ...)`).
+/// Returns `Ok(())` only after the user approves UAC and the elevated instance starts.
+pub fn relaunch_as_administrator() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
+    let exe_str = exe.to_string_lossy().to_string();
+    let params_str: String = std::env::args()
+        .skip(1)
+        .map(|a| quote_win_cli_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cwd_opt = std::env::current_dir()
+        .ok()
+        .map(|p| wide(&p.to_string_lossy()));
+
+    let op = wide("runas");
+    let file_w = wide(&exe_str);
+    let params_w = if params_str.is_empty() {
+        None
+    } else {
+        Some(wide(&params_str))
+    };
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let res = ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file_w.as_ptr(),
+            params_w
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            cwd_opt
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            SW_SHOWNORMAL,
+        ) as isize;
+        if res > 32 {
+            Ok(())
+        } else {
+            Err(format!("UAC elevation cancelled or failed (code={})", res))
         }
     }
 }

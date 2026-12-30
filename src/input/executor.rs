@@ -406,8 +406,11 @@ impl CommandExecutor {
                 | "scroll"
                 | "hold"
                 | "press"
+                | "key"
                 | "hotkey"
+                | "keys"
                 | "text"
+                | "type"
         );
         fn takeover_outcome(info: (i32, i32, i32, i32)) -> ExecOutcome {
             let (ex, ey, ax, ay) = info;
@@ -424,6 +427,42 @@ impl CommandExecutor {
         if is_physical_input {
             if let Some(info) = self.check_human_mouse_takeover() {
                 return takeover_outcome(info);
+            }
+            if !self.dry_run && self.target_hwnd.is_none() {
+                let target_pt = if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                    let (fx, fy) = self.resolve_xy(cmd, self.cur_x, self.cur_y);
+                    Some(self.frame_to_screen(fx, fy))
+                } else {
+                    None
+                };
+                if let Some(elev_exe) = detect_uipi_elevated_block(target_pt) {
+                    let display_exe = if elev_exe.is_empty() {
+                        "administrator".to_string()
+                    } else {
+                        elev_exe
+                    };
+                    logx::warn(
+                        "CMD",
+                        &format!(
+                            "elevated_window blocked by Windows UIPI (target={}, process_elevated=false)",
+                            display_exe
+                        ),
+                    );
+                    return ExecOutcome {
+                        status: "failed",
+                        summary: format!("elevated_window({})", display_exe),
+                        finish: false,
+                        ui_note: None,
+                        code: Some("elevated_window"),
+                        output: Some(json!({
+                            "reason": "elevated_window",
+                            "requires_elevation": true,
+                            "foreground_exe": display_exe,
+                            "not_executed": true,
+                            "message": "Foreground or target window is running as Administrator and isolated by Windows UIPI. Relaunch OpenDive as Administrator or switch focus to a standard window.",
+                        })),
+                    };
+                }
             }
             // Local High-Risk Action Audit Guard (interactive desktop mode only; never blocks headless/dry-run/unit tests)
             if self.interactive_mode && !self.dry_run && self.target_hwnd.is_none() {
@@ -1893,12 +1932,14 @@ pub fn snapshot_desktop_context(
         })
         .collect();
 
+    let fg_elevated = !raw_fg.is_null() && !ui::is_own_hwnd(raw_fg) && win32::is_window_elevated(raw_fg);
     if let Some(fg) = fg_entry {
         json!({
             "fg_app": fg.app,
             "fg_exe": fg.exe,
             "fg_title": fg.title,
             "fg_state": fg.state,
+            "fg_elevated": fg_elevated,
             "fg_rect": fg.rect_norm,
             "cursor_norm": cursor_norm,
             "open_apps": open_apps,
@@ -1909,11 +1950,41 @@ pub fn snapshot_desktop_context(
             "fg_exe": "",
             "fg_title": "",
             "fg_state": "normal",
+            "fg_elevated": fg_elevated,
             "fg_rect": [0, 0, 1000, 1000],
             "cursor_norm": cursor_norm,
             "open_apps": open_apps,
         })
     }
+}
+
+/// Checks whether Windows UIPI will block synthetic desktop input from the current non-elevated
+/// process because either the active foreground window or the window under `target_screen` is
+/// running with Administrator privileges. Always returns `None` when OpenDive itself is elevated.
+fn detect_uipi_elevated_block(target_screen: Option<(i32, i32)>) -> Option<String> {
+    if win32::is_current_process_elevated() {
+        return None;
+    }
+    unsafe {
+        let fg = win32::GetForegroundWindow();
+        if !fg.is_null() && !ui::is_own_hwnd(fg) && win32::is_window_elevated(fg) {
+            return Some(window_exe_norm(fg));
+        }
+        if let Some((sx, sy)) = target_screen {
+            let h = win32::WindowFromPoint(win32::POINT { x: sx, y: sy });
+            if !h.is_null() {
+                let root = win32::GetAncestor(h, win32::GA_ROOT);
+                let check = if root.is_null() { h } else { root };
+                if !check.is_null()
+                    && !ui::is_own_hwnd(check)
+                    && win32::is_window_elevated(check)
+                {
+                    return Some(window_exe_norm(check));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn window_title_norm(hwnd: win32::HWND) -> String {
