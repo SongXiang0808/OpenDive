@@ -251,23 +251,24 @@ pub fn inspect_official_skydive_db(db_path: &Path) -> Result<OfficialSkydiveDbIn
     let pending_queue_count = query_single_i64(&conn, "SELECT COUNT(*) FROM pending")
         .unwrap_or(0)
         .max(0) as usize;
-    let (has_live_id, confirmed, writer_pid) = {
+    let (has_live_id, confirmed, writer_pid, writer_process) = {
         let mut st = conn.prepare(
-            "SELECT id, confirmed, writer_pid FROM history_session WHERE singleton = 1",
+            "SELECT id, confirmed, writer_pid, writer_process FROM history_session WHERE singleton = 1",
         )?;
         if st.step()? == StepResult::Row {
             (
                 st.col_opt_text(0).is_some_and(|s| !s.is_empty()),
                 st.col_i64(1) != 0,
                 st.col_opt_i64(2).filter(|&p| p > 0).map(|p| p as u64),
+                st.col_opt_text(3),
             )
         } else {
-            (false, false, None)
+            (false, false, None, None)
         }
     };
     let writer_alive = writer_pid
         .filter(|&pid| pid != std::process::id() as u64)
-        .is_some_and(|pid| is_pid_alive(pid as u32));
+        .is_some_and(|pid| is_writer_process_alive(pid as u32, writer_process.as_deref()));
     let active_session_in_progress = (has_live_id || confirmed) && writer_alive;
 
     Ok(OfficialSkydiveDbInfo {
@@ -311,7 +312,7 @@ fn official_skydive_tasks_root() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+fn is_writer_process_alive(pid: u32, writer_process: Option<&str>) -> bool {
     if pid == 0 {
         return false;
     }
@@ -328,13 +329,39 @@ fn is_pid_alive(pid: u32) -> bool {
         }
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(h, &mut code) != 0;
+        if !ok || code != STILL_ACTIVE {
+            let _ = win32::CloseHandle(h);
+            return false;
+        }
+        // Verify the live PID still belongs to a Skydive/OpenDive executable so a recycled
+        // Windows PID from a previously force-killed session never blocks shared DB access.
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as win32::DWORD;
+        let got_name =
+            win32::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0;
         let _ = win32::CloseHandle(h);
-        ok && code == STILL_ACTIVE
+        if !got_name {
+            return true;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full)
+            .to_ascii_lowercase();
+        if writer_process
+            .map(str::trim)
+            .is_some_and(|w| w.eq_ignore_ascii_case("opendive"))
+        {
+            exe == "opendive.exe"
+        } else {
+            exe.contains("skydive") || exe.contains("codex") || exe == "opendive.exe"
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn is_pid_alive(_pid: u32) -> bool {
+fn is_writer_process_alive(_pid: u32, _writer_process: Option<&str>) -> bool {
     false
 }
 
@@ -770,6 +797,45 @@ pub struct TaskMemorySession {
 
 impl Drop for TaskMemorySession {
     fn drop(&mut self) {
+        if self.archive.has_pending_task() {
+            let reconciled = self.archive.reconcile_interrupted_tasks("paused", now_unix_f64());
+            if !reconciled.is_empty() {
+                if let Some(ref conn) = self.conn {
+                    let persist_res = match self.backend {
+                        StorageBackend::OpenDiveSqlite => {
+                            persist_reconciled_tasks_opendive(conn, &reconciled)
+                        }
+                        StorageBackend::OfficialSkydiveV4 {
+                            ref writer_epoch,
+                            claimed_writer: true,
+                            ..
+                        } => persist_reconciled_tasks_official_v4(
+                            conn,
+                            &reconciled,
+                            Some(writer_epoch),
+                            false,
+                        ),
+                        StorageBackend::OfficialSkydiveV4 {
+                            claimed_writer: false,
+                            ..
+                        } => Ok(()),
+                    };
+                    match persist_res {
+                        Ok(()) => logx::info(
+                            "MEM",
+                            &format!(
+                                "Paused {} open task(s) on session close (state=done, reason=paused, hidden=false)",
+                                reconciled.len()
+                            ),
+                        ),
+                        Err(e) => logx::warn(
+                            "MEM",
+                            &format!("Failed persisting paused tasks on close: {}", e),
+                        ),
+                    }
+                }
+            }
+        }
         if let Some(ref conn) = self.conn {
             if let StorageBackend::OfficialSkydiveV4 {
                 ref writer_epoch,
@@ -864,6 +930,39 @@ impl ArchiveState {
         self.tasks
             .values()
             .any(|task| matches!(task["state"].as_str(), Some("active" | "queued")))
+    }
+
+    /// Reconciles leftover `active` / `queued` tasks into official Skydive's terminal paused
+    /// representation (`state = "done"`, `reason = "paused" | "unexpectedExit"`, `hidden = false`,
+    /// `changed = now`, plus `deactivated = now` when `activated` was set).
+    ///
+    /// Official `Skydive.exe` transitions unfinished tasks this way on disconnect / crash recovery
+    /// so every task stays visible in `state_snapshot` (`hidden: false`) for cross-session memory
+    /// continuity while preventing OpenAI's server from deadlocking after `memory.history.page`
+    /// (`page=0`) on a new (`resume: false`) session stream.
+    fn reconcile_interrupted_tasks(&mut self, reason: &str, now_ts: f64) -> Vec<(u64, String)> {
+        let mut updated = Vec::new();
+        for (&tid, val) in self.tasks.iter_mut() {
+            if !matches!(val["state"].as_str(), Some("active" | "queued")) {
+                continue;
+            }
+            let Some(obj) = val.as_object_mut() else {
+                continue;
+            };
+            obj.insert("state".to_string(), json!("done"));
+            obj.insert("reason".to_string(), json!(reason));
+            obj.insert("hidden".to_string(), json!(false));
+            obj.insert("changed".to_string(), json!(now_ts));
+            let has_activated = obj.get("activated").is_some_and(|v| !v.is_null());
+            let has_deactivated = obj.get("deactivated").is_some_and(|v| !v.is_null());
+            if has_activated && !has_deactivated {
+                obj.insert("deactivated".to_string(), json!(now_ts));
+            }
+            if let Ok(encoded) = serde_json::to_string(obj) {
+                updated.push((tid, encoded));
+            }
+        }
+        updated
     }
 
     fn snapshot(&self) -> Result<Value, String> {
@@ -1179,13 +1278,29 @@ impl TaskMemorySession {
         };
 
         // Always open a fresh history stream (`resume: false`, new `history.id`) for a new
-        // WebRTC connection while preserving `revision`, `next_task_id`, `tasks` (including
-        // queued/paused work), `files`, `items`, and `last_update_id` in `state_snapshot`.
-        // Reusing an old `history.id` with `resume: true` across separate connections causes
-        // OpenAI's Skydive server to stall silently after page 0 (verified in live sessions).
+        // WebRTC connection while preserving `revision`, `next_task_id`, `tasks`, `files`,
+        // `items`, and `last_update_id` in `state_snapshot`.
+        // Reconcile any leftover `active`/`queued` tasks from a prior ended/crashed session to
+        // official Skydive's `state="done", reason="paused", hidden=false` so the model retains
+        // full memory of interrupted work without triggering a server inference stall after page 0.
         if archive.revision > 0 {
             archive.id = Uuid::new_v4().to_string();
             archive.last_item_sequence = None;
+            if archive.has_pending_task() {
+                let reconciled = archive.reconcile_interrupted_tasks("paused", now_unix_f64());
+                if !reconciled.is_empty() {
+                    if let Some(ref c) = conn {
+                        persist_reconciled_tasks_opendive(c, &reconciled)?;
+                    }
+                    logx::info(
+                        "MEM",
+                        &format!(
+                            "Reconciled {} interrupted task(s) from prior session -> state=done, reason=paused, hidden=false (preserved in memory)",
+                            reconciled.len()
+                        ),
+                    );
+                }
+            }
         }
         archive.number = archive
             .number
@@ -1237,10 +1352,36 @@ impl TaskMemorySession {
             std::time::Duration::from_millis(1200),
         )?;
 
-        let (mut archive, conn, origin_max_rowid) = open_existing_official_v4(db_path)?;
+        let (mut archive, conn, origin_max_rowid, had_stale_session) =
+            open_existing_official_v4(db_path)?;
         if archive.revision > 0 {
             archive.id = Uuid::new_v4().to_string();
             archive.last_item_sequence = None;
+            if archive.has_pending_task() {
+                let reason = if had_stale_session {
+                    "unexpectedExit"
+                } else {
+                    "paused"
+                };
+                ensure_official_one_time_backup(&conn, db_path, backup_dir, archive.revision)?;
+                let reconciled = archive.reconcile_interrupted_tasks(reason, now_unix_f64());
+                if !reconciled.is_empty() {
+                    persist_reconciled_tasks_official_v4(
+                        &conn,
+                        &reconciled,
+                        None,
+                        had_stale_session,
+                    )?;
+                    logx::info(
+                        "MEM",
+                        &format!(
+                            "Reconciled {} interrupted task(s) from prior session -> state=done, reason={}, hidden=false (preserved in memory)",
+                            reconciled.len(),
+                            reason
+                        ),
+                    );
+                }
+            }
         }
         archive.number = archive
             .number
@@ -2020,7 +2161,7 @@ fn build_official_file_value(
     (val, bytes)
 }
 
-fn check_official_v4_idle_and_ready(conn: &SqliteConn) -> Result<u64, String> {
+fn check_official_v4_idle_and_ready(conn: &SqliteConn) -> Result<(u64, bool), String> {
     let pending_cnt = query_single_i64(conn, "SELECT COUNT(*) FROM pending")?;
     if pending_cnt > 0 {
         return Err(format!(
@@ -2029,7 +2170,7 @@ fn check_official_v4_idle_and_ready(conn: &SqliteConn) -> Result<u64, String> {
         ));
     }
     let mut st = conn.prepare(
-        "SELECT number, id, confirmed, writer_pid FROM history_session WHERE singleton = 1",
+        "SELECT number, id, confirmed, writer_pid, writer_process FROM history_session WHERE singleton = 1",
     )?;
     if st.step()? != StepResult::Row {
         return Err("Official Skydive DB missing history_session row".to_string());
@@ -2038,20 +2179,24 @@ fn check_official_v4_idle_and_ready(conn: &SqliteConn) -> Result<u64, String> {
     let live_id = st.col_opt_text(1).filter(|s| !s.is_empty());
     let confirmed = st.col_i64(2) != 0;
     let writer_pid = st.col_opt_i64(3).filter(|&p| p > 0).map(|p| p as u64);
+    let writer_process = st.col_opt_text(4);
     let my_pid = std::process::id() as u64;
     let other_alive = writer_pid
         .filter(|&pid| pid != my_pid)
-        .is_some_and(|pid| is_pid_alive(pid as u32));
-    if (live_id.is_some() || confirmed) && other_alive {
+        .is_some_and(|pid| is_writer_process_alive(pid as u32, writer_process.as_deref()));
+    let has_session_markers = live_id.is_some() || confirmed;
+    if has_session_markers && other_alive {
         return Err(format!(
             "原生 Skydive 正在进行活跃会话 (PID={})，请先结束原生会话后再共享连接",
             writer_pid.unwrap_or(0)
         ));
     }
-    Ok(number)
+    Ok((number, has_session_markers))
 }
 
-fn open_existing_official_v4(db_path: &Path) -> Result<(ArchiveState, SqliteConn, i64), String> {
+fn open_existing_official_v4(
+    db_path: &Path,
+) -> Result<(ArchiveState, SqliteConn, i64, bool), String> {
     let conn = SqliteConn::open_rw(db_path)?;
     conn.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
 
@@ -2094,7 +2239,7 @@ fn open_existing_official_v4(db_path: &Path) -> Result<(ArchiveState, SqliteConn
         }
     }
 
-    let session_number = check_official_v4_idle_and_ready(&conn)?;
+    let (session_number, had_stale_session) = check_official_v4_idle_and_ready(&conn)?;
 
     let (revision, last_update_id, last_digest, next_task_id) = {
         let mut st = conn.prepare(
@@ -2194,7 +2339,7 @@ fn open_existing_official_v4(db_path: &Path) -> Result<(ArchiveState, SqliteConn
         recent,
         item_count,
     };
-    Ok((archive, conn, origin_max_rowid))
+    Ok((archive, conn, origin_max_rowid, had_stale_session))
 }
 
 fn ensure_official_one_time_backup(
@@ -2487,6 +2632,102 @@ fn apply_official_v4_delta(
             }
             Ok(count)
         }
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+fn persist_reconciled_tasks_opendive(
+    conn: &SqliteConn,
+    updated: &[(u64, String)],
+) -> Result<(), String> {
+    if updated.is_empty() {
+        return Ok(());
+    }
+    conn.exec("BEGIN IMMEDIATE;")?;
+    let tx_res = (|| -> Result<(), String> {
+        let mut st =
+            conn.prepare("UPDATE tasks SET record = ?1, wire_bytes = ?2 WHERE id = ?3")?;
+        for (tid, encoded) in updated {
+            st.reset()?;
+            st.bind_text(1, encoded)?;
+            st.bind_i64(2, encoded.len() as i64)?;
+            st.bind_i64(3, *tid as i64)?;
+            st.step()?;
+        }
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => match conn.exec("COMMIT;") {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = conn.exec("ROLLBACK;");
+                Err(e)
+            }
+        },
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+fn persist_reconciled_tasks_official_v4(
+    conn: &SqliteConn,
+    updated: &[(u64, String)],
+    expected_writer_epoch: Option<&str>,
+    clear_stale_session: bool,
+) -> Result<(), String> {
+    if updated.is_empty() && !clear_stale_session {
+        return Ok(());
+    }
+    conn.exec("PRAGMA foreign_keys = ON;")?;
+    conn.exec("BEGIN IMMEDIATE;")?;
+    let tx_res = (|| -> Result<(), String> {
+        if let Some(expected_epoch) = expected_writer_epoch {
+            let mut st = conn.prepare("SELECT writer_epoch FROM state WHERE singleton = 1")?;
+            let db_epoch = if st.step()? == StepResult::Row {
+                st.col_opt_text(0)
+            } else {
+                None
+            };
+            if db_epoch.as_deref() != Some(expected_epoch) {
+                return Err(
+                    "Official Skydive DB writer_epoch fenced before pausing tasks".to_string(),
+                );
+            }
+        } else {
+            let _ = check_official_v4_idle_and_ready(conn)?;
+        }
+
+        if !updated.is_empty() {
+            let mut st =
+                conn.prepare("UPDATE tasks SET record = ?1, wire_bytes = ?2 WHERE id = ?3")?;
+            for (tid, encoded) in updated {
+                let bytes = encoded.as_bytes();
+                st.reset()?;
+                st.bind_blob(1, bytes)?;
+                st.bind_i64(2, bytes.len() as i64)?;
+                st.bind_i64(3, *tid as i64)?;
+                st.step()?;
+            }
+        }
+        if clear_stale_session {
+            conn.exec("UPDATE history_session SET id = NULL, confirmed = 0 WHERE singleton = 1;")?;
+            conn.exec("UPDATE state SET writer_epoch = NULL WHERE singleton = 1;")?;
+        }
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => match conn.exec("COMMIT;") {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = conn.exec("ROLLBACK;");
+                Err(e)
+            }
+        },
         Err(e) => {
             let _ = conn.exec("ROLLBACK;");
             Err(e)
@@ -2947,6 +3188,13 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn now_unix_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 fn validate_key(key: &str) -> Result<(), String> {
@@ -3710,7 +3958,9 @@ mod tests {
         let orig_history_id = sess.history_id().to_string();
         drop(sess);
 
-        // Reconnect while task 7 is still active/queued -> fresh history stream while preserving snapshot
+        // Reconnect after session closed with task 7 still active -> fresh history stream with
+        // task 7 reconciled to official Skydive's `state="done", reason="paused", hidden=false`
+        // so it stays visible in `state_snapshot` without deadlocking the new stream.
         let mut sess2 = TaskMemorySession::open(&dir, &key).unwrap();
         let mut offer2 = json!({});
         sess2.extend_offer(&mut offer2).unwrap();
@@ -3718,11 +3968,14 @@ mod tests {
         assert_eq!(offer2["history"]["number"], 2);
         assert_eq!(offer2["history"]["resume"], false);
         assert!(offer2["history"].get("last_item_sequence").is_none());
-        assert!(sess2.has_pending_task());
+        assert!(!sess2.has_pending_task());
         assert_eq!(offer2["state_snapshot"]["revision"], 1);
         assert_eq!(offer2["state_snapshot"]["last_update_id"], "upd_1");
         assert_eq!(offer2["state_snapshot"]["next_task_id"], 8);
         assert_eq!(offer2["state_snapshot"]["tasks"][0]["id"], 7);
+        assert_eq!(offer2["state_snapshot"]["tasks"][0]["state"], "done");
+        assert_eq!(offer2["state_snapshot"]["tasks"][0]["reason"], "paused");
+        assert_eq!(offer2["state_snapshot"]["tasks"][0]["hidden"], false);
         assert!(!offer2.to_string().contains("sealed"));
 
         let res2 = sess2.handle_event(&history_req(1, 0, "gzip-binary-v1")).unwrap();
@@ -4356,16 +4609,167 @@ mod tests {
             assert_eq!(st.col_opt_text(1), None);
             assert_eq!(st.col_i64(2), 0);
         }
-        // Re-opening sees both items in descending order
+        // Re-opening sees both items in descending order and both tasks cleanly paused
         let mut sess2 = TaskMemorySession::open_official_v4(&db_path, &backup_dir).unwrap();
         assert_eq!(sess2.revision(), 11);
         assert_eq!(sess2.item_count(), 2);
+        assert!(!sess2.has_pending_task());
+        let mut offer2 = json!({});
+        sess2.extend_offer(&mut offer2).unwrap();
+        for t in offer2["state_snapshot"]["tasks"].as_array().unwrap() {
+            assert_eq!(t["state"], "done");
+            assert_eq!(t["reason"], "paused");
+            assert_eq!(t["hidden"], false);
+        }
         let page2 = sess2.handle_event(&history_req(11, 0, "gzip-binary-v1")).unwrap();
         let p2_items = unpack_binary_pages(&page2.outbound, 11, 0);
         assert_eq!(p2_items.len(), 2);
         assert_eq!(p2_items[0]["id"], "item_new_2");
         assert_eq!(p2_items[1]["id"], "item_old_1");
         drop(sess2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn official_v4_reconciles_crashed_open_tasks_and_ignores_recycled_non_skydive_pid() {
+        let dir = temp_dir();
+        let db_path = dir.join("primary.sqlite3");
+        let backup_dir = dir.join("backups");
+        create_mock_official_v4_db(&db_path);
+
+        // Seed an active task (with activated timestamp), a queued task (no activated),
+        // an already-done task, AND a crashed session marker pointing to a live unrelated process
+        // (simulating a recycled Windows PID after an ungraceful exit).
+        #[cfg(windows)]
+        let unrelated_child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 4 127.0.0.1 >nul"])
+            .spawn()
+            .ok();
+        #[cfg(windows)]
+        let recycled_pid = unrelated_child.as_ref().map(|c| c.id()).unwrap_or(999_999);
+        #[cfg(not(windows))]
+        let recycled_pid = 999_999u32;
+
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            let active_json = br#"{"id":19,"state":"active","activated":1000.0,"hidden":false,"title":"Active 19"}"#;
+            let mut st = conn
+                .prepare("UPDATE tasks SET record = ?1, wire_bytes = ?2 WHERE id = 19")
+                .unwrap();
+            st.bind_blob(1, active_json).unwrap();
+            st.bind_i64(2, active_json.len() as i64).unwrap();
+            st.step().unwrap();
+
+            let queued_json = br#"{"id":21,"state":"queued","hidden":false,"title":"Queued 21"}"#;
+            let mut st = conn
+                .prepare("INSERT INTO tasks(id, record, wire_bytes) VALUES(21, ?1, ?2)")
+                .unwrap();
+            st.bind_blob(1, queued_json).unwrap();
+            st.bind_i64(2, queued_json.len() as i64).unwrap();
+            st.step().unwrap();
+
+            let done_json = br#"{"id":22,"state":"done","reason":"success","hidden":true,"title":"Done 22"}"#;
+            let mut st = conn
+                .prepare("INSERT INTO tasks(id, record, wire_bytes) VALUES(22, ?1, ?2)")
+                .unwrap();
+            st.bind_blob(1, done_json).unwrap();
+            st.bind_i64(2, done_json.len() as i64).unwrap();
+            st.step().unwrap();
+
+            let mut st = conn
+                .prepare("UPDATE history_session SET id='crashed_sess', confirmed=1, writer_pid=?1, writer_process='opendive' WHERE singleton=1")
+                .unwrap();
+            st.bind_i64(1, recycled_pid as i64).unwrap();
+            st.step().unwrap();
+            conn.exec("UPDATE state SET writer_epoch='stale_epoch', next_task_id=23 WHERE singleton=1;")
+                .unwrap();
+        }
+
+        // Inspect must NOT false-positive on the recycled unrelated cmd.exe PID!
+        let info = inspect_official_skydive_db(&db_path).unwrap();
+        assert!(!info.writer_alive, "recycled cmd.exe PID must not match opendive writer");
+        assert!(!info.active_session_in_progress);
+        assert_eq!(info.pending_tasks, 2);
+
+        // Opening reconciles both open tasks -> state=done, reason=unexpectedExit, hidden=false,
+        // clears stale session markers, and creates the pre-share backup first.
+        let mut sess = TaskMemorySession::open_official_v4(&db_path, &backup_dir).unwrap();
+        assert!(!sess.has_pending_task());
+        let mut offer = json!({});
+        sess.extend_offer(&mut offer).unwrap();
+        let snap_tasks = offer["state_snapshot"]["tasks"].as_array().unwrap();
+        assert_eq!(snap_tasks.len(), 3);
+
+        let t19 = snap_tasks.iter().find(|t| t["id"] == 19).unwrap();
+        assert_eq!(t19["state"], "done");
+        assert_eq!(t19["reason"], "unexpectedExit");
+        assert_eq!(t19["hidden"], false);
+        assert!(t19["deactivated"].as_f64().is_some(), "activated task must receive deactivated timestamp");
+        assert!(t19["changed"].as_f64().is_some());
+
+        let t21 = snap_tasks.iter().find(|t| t["id"] == 21).unwrap();
+        assert_eq!(t21["state"], "done");
+        assert_eq!(t21["reason"], "unexpectedExit");
+        assert_eq!(t21["hidden"], false);
+        assert!(t21.get("deactivated").is_none(), "never-activated queued task must not invent deactivated");
+
+        let t22 = snap_tasks.iter().find(|t| t["id"] == 22).unwrap();
+        assert_eq!(t22["state"], "done");
+        assert_eq!(t22["reason"], "success");
+        assert_eq!(t22["hidden"], true);
+
+        // Commit a new active task during this session and verify Drop pauses it cleanly
+        sess.handle_event(&json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 10,
+                "update_id": "upd_pause_on_drop",
+                "upsert_tasks": [{"id": 23, "state": "active", "activated": 2000.0, "hidden": false, "title": "Live 23"}]
+            }
+        }))
+        .unwrap();
+        assert!(sess.has_pending_task());
+        drop(sess);
+
+        #[cfg(windows)]
+        if let Some(mut c) = unrelated_child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+
+        // Verify persisted SQLite state: integrity, FKs, exact wire_bytes, clean session markers
+        let verify = SqliteConn::open_ro(&db_path).unwrap();
+        {
+            let mut st = verify.prepare("PRAGMA integrity_check").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_text(0), "ok");
+        }
+        {
+            let mut st = verify.prepare("PRAGMA foreign_key_check").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Done);
+        }
+        {
+            let mut st = verify.prepare("SELECT record, wire_bytes FROM tasks WHERE id = 23").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            let blob = st.col_blob(0);
+            let wb = st.col_i64(1) as usize;
+            assert_eq!(wb, blob.len());
+            let v: Value = serde_json::from_slice(&blob).unwrap();
+            assert_eq!(v["state"], "done");
+            assert_eq!(v["reason"], "paused");
+            assert_eq!(v["hidden"], false);
+            assert!(v["deactivated"].as_f64().is_some());
+        }
+        {
+            let mut st = verify
+                .prepare("SELECT id, confirmed FROM history_session WHERE singleton = 1")
+                .unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_opt_text(0), None);
+            assert_eq!(st.col_i64(1), 0);
+        }
+        let backups: Vec<_> = fs::read_dir(&backup_dir).unwrap().flatten().collect();
+        assert_eq!(backups.len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 

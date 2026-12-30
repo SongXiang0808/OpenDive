@@ -394,12 +394,36 @@ impl AccountStore {
 
         let persisted: PersistedAccounts = fs::read_to_string(&accounts_path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| {
+                let trimmed = s.trim_start_matches('\u{feff}').trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                match serde_json::from_str(trimmed) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        logx::warn("ACCT", &format!("Failed parsing accounts.json: {}", e));
+                        None
+                    }
+                }
+            })
             .unwrap_or_default();
 
         let settings: AppSettings = fs::read_to_string(&settings_path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| {
+                let trimmed = s.trim_start_matches('\u{feff}').trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                match serde_json::from_str(trimmed) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        logx::warn("ACCT", &format!("Failed parsing settings.json: {}", e));
+                        None
+                    }
+                }
+            })
             .unwrap_or_default();
 
         Self {
@@ -1377,5 +1401,32 @@ mod tests {
         let explicit_off: AppSettings =
             serde_json::from_str(r#"{"share_official_skydive_db": false}"#).unwrap();
         assert!(!explicit_off.share_official_skydive_db);
+    }
+
+    #[test]
+    fn test_load_from_dir_strips_utf8_bom_on_settings_and_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "opendive_bom_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            "\u{feff}{\"reasoning\":\"high\",\"share_official_skydive_db\":false,\"fps\":12}",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("accounts.json"),
+            "\u{feff}{\"accounts\":[],\"rr_cursor\":3}",
+        )
+        .unwrap();
+
+        let store = AccountStore::load_from_dir(dir.clone());
+        let s = store.settings();
+        assert_eq!(s.reasoning, "high");
+        assert!(!s.share_official_skydive_db);
+        assert_eq!(s.fps, 12);
+        assert_eq!(store.rr_cursor, 3);
+        let _ = fs::remove_dir_all(dir);
     }
 }
