@@ -54,6 +54,7 @@ struct CliArgs {
     preview_state: Option<String>,
     preview_theme: Option<String>,
     preview_audit_screenshot: Option<String>,
+    preview_overlay_screenshot: Option<String>,
     help: bool,
 }
 
@@ -212,6 +213,12 @@ fn parse_args() -> CliArgs {
                     i += 1;
                 }
             }
+            "--preview-overlay-screenshot" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.preview_overlay_screenshot = Some(v.clone());
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -283,6 +290,20 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("Failed saving audit preview: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref ov_path) = args.preview_overlay_screenshot {
+        let theme = args.preview_theme.as_deref().unwrap_or("dark");
+        match ui::overlay::save_overlay_preview_png(ov_path, theme) {
+            Ok(_) => {
+                println!("Saved overlay preview -> {}", ov_path);
+                return;
+            }
+            Err(e) => {
+                eprintln!("Failed saving overlay preview: {}", e);
                 std::process::exit(1);
             }
         }

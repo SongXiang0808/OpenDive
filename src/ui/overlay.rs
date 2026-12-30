@@ -13,12 +13,8 @@
 //! - `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`, click ripples & confirm target reticle
 
 use crate::platform::win32;
-use crate::ui::render::{
-    blend_gdi_text_alpha, create_ui_font, draw_arc_aa, draw_circle_aa, draw_colored_shadow_pill,
-    draw_glass_pill, draw_ring_aa, draw_segment_aa_alpha, draw_stroke_pill_only,
-    measure_text_width, measure_wrapped_text_height, parse_skydive_color, present_layered_argb,
-    sd_segment,
-};
+use crate::ui::d2d::{ColorF, D2dSurface, GradientStop, ParagraphAlign, Point2F, TextAlign};
+use crate::ui::render::{parse_skydive_color, sd_segment};
 use serde_json::{json, Value};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -154,14 +150,14 @@ impl DrawPrimitive {
             Self::Label {
                 x, y, text, size, ..
             } => {
-                // Fast approximate hit-box for spatial eraser and lasso selection
+                // Left-anchored hit-box matching official `RasterInkLabelWindows` & model `eraser` sweeps
                 let est_chars = text.chars().count().max(2) as f32;
-                let est_w = (est_chars * size * 0.68 + size * 1.4).clamp(64.0, 960.0);
+                let est_w = (est_chars * size * 0.72 + size * 1.4).clamp(64.0, 1100.0);
                 let est_h = (size * 1.65).max(28.0);
                 (
-                    x - est_w * 0.5,
+                    x - size * 0.6,
                     y - est_h * 0.5,
-                    x + est_w * 0.5,
+                    x + est_w,
                     y + est_h * 0.5,
                 )
             }
@@ -322,6 +318,7 @@ struct OverlayScene {
     selected_indices: Vec<usize>,
     clipboard: (Vec<DrawPrimitive>, (f32, f32)),
     primitives: Vec<DrawPrimitive>,
+    primitive_times: Vec<Instant>,
     confirm_ring: Option<ConfirmTargetRing>,
     ripples: Vec<ClickRipple>,
     cursor_angle_deg: f32,
@@ -358,9 +355,21 @@ impl OverlayScene {
             .any(|p| matches!(p, DrawPrimitive::Label { .. }))
     }
 
+    fn has_active_primitive_animation(&self) -> bool {
+        let now = Instant::now();
+        self.primitive_times
+            .iter()
+            .any(|t| now.saturating_duration_since(*t) < Duration::from_millis(380))
+    }
+
     fn upsert(&mut self, item: DrawPrimitive) {
+        let now = Instant::now();
+        if self.primitive_times.len() != self.primitives.len() {
+            self.primitive_times.resize(self.primitives.len(), now);
+        }
         if let Some(id) = item.id().map(str::to_string) {
             if let Some(pos) = self.primitives.iter().position(|p| p.id() == Some(id.as_str())) {
+                // Preserve original creation timestamp so live `delta` text updates never re-pop
                 self.primitives[pos] = item;
                 self.revision = self.revision.wrapping_add(1);
                 return;
@@ -385,8 +394,10 @@ impl OverlayScene {
             }
         }
         self.primitives.push(item);
+        self.primitive_times.push(now);
         if self.primitives.len() > 256 {
             self.primitives.remove(0);
+            self.primitive_times.remove(0);
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -397,10 +408,16 @@ impl OverlayScene {
         if eraser_pts.is_empty() {
             return false;
         }
+        let now = Instant::now();
+        if self.primitive_times.len() != self.primitives.len() {
+            self.primitive_times.resize(self.primitives.len(), now);
+        }
         let mut next = Vec::with_capacity(self.primitives.len());
+        let mut next_times = Vec::with_capacity(self.primitives.len());
         let mut changed = false;
+        let old_times: Vec<Instant> = self.primitive_times.drain(..).collect();
 
-        for prim in self.primitives.drain(..) {
+        for (prim, ts) in self.primitives.drain(..).zip(old_times.into_iter()) {
             match prim {
                 DrawPrimitive::BgPolyline {
                     id,
@@ -417,6 +434,7 @@ impl OverlayScene {
                             stroke,
                             width,
                         });
+                        next_times.push(ts);
                     } else {
                         changed = true;
                         for seg in pieces {
@@ -426,6 +444,7 @@ impl OverlayScene {
                                 stroke,
                                 width,
                             });
+                            next_times.push(ts);
                         }
                     }
                 }
@@ -444,6 +463,7 @@ impl OverlayScene {
                             stroke,
                             width,
                         });
+                        next_times.push(ts);
                     } else {
                         changed = true;
                         for seg in pieces {
@@ -453,6 +473,7 @@ impl OverlayScene {
                                 stroke,
                                 width,
                             });
+                            next_times.push(ts);
                         }
                     }
                 }
@@ -468,12 +489,14 @@ impl OverlayScene {
                         changed = true;
                     } else {
                         next.push(other);
+                        next_times.push(ts);
                     }
                 }
             }
         }
 
         self.primitives = next;
+        self.primitive_times = next_times;
         if changed {
             self.selected_indices.clear();
             self.revision = self.revision.wrapping_add(1);
@@ -536,9 +559,9 @@ impl OverlayController {
         }
         self.ensure_started();
         let col = match button {
-            "right" => (249, 115, 22),
-            "middle" => (168, 85, 247),
-            _ => (56, 189, 248),
+            "right" => (255, 149, 0),
+            "middle" => (175, 82, 222),
+            _ => (146, 199, 249),
         };
         if let Ok(mut s) = self.scene.lock() {
             s.ripples.push(ClickRipple {
@@ -573,6 +596,7 @@ impl OverlayController {
             s.selection_poly = None;
             s.selected_indices.clear();
             s.primitives.clear();
+            s.primitive_times.clear();
             s.revision = s.revision.wrapping_add(1);
         }
     }
@@ -831,8 +855,17 @@ impl OverlayController {
                                     s.clipboard = (picked, anchor);
                                     let sel = s.selected_indices.clone();
                                     let mut idx = 0usize;
+                                    let keep_mask: Vec<bool> = (0..s.primitives.len())
+                                        .map(|i| !sel.contains(&i))
+                                        .collect();
                                     s.primitives.retain(|_| {
-                                        let keep = !sel.contains(&idx);
+                                        let keep = keep_mask.get(idx).copied().unwrap_or(true);
+                                        idx += 1;
+                                        keep
+                                    });
+                                    idx = 0;
+                                    s.primitive_times.retain(|_| {
+                                        let keep = keep_mask.get(idx).copied().unwrap_or(true);
                                         idx += 1;
                                         keep
                                     });
@@ -888,7 +921,7 @@ impl OverlayController {
                         (250, 252, 255, 0.96),
                     );
                     let raw_size = cmd.get("size").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
-                    let scaled_size = (raw_size * scale_r * 0.78).clamp(16.0, 50.0);
+                    let scaled_size = (raw_size * scale_r * 0.64).clamp(15.0, 44.0);
                     if !txt.is_empty() {
                         note_out = Some(txt.clone());
                         if let Ok(mut s) = self.scene.lock() {
@@ -1128,7 +1161,7 @@ impl OverlayController {
                         cmd.get("color").and_then(|v| v.as_str()),
                         (250, 252, 255, 0.96),
                     );
-                    let size = read_num(cmd, &["size"]).unwrap_or(18.0) * scale_r * 0.78;
+                    let size = read_num(cmd, &["size"]).unwrap_or(18.0) * scale_r * 0.64;
                     let emphasized = cmd
                         .get("emphasized")
                         .and_then(|v| v.as_bool())
@@ -1141,7 +1174,7 @@ impl OverlayController {
                             y: sy(y),
                             text: txt,
                             color,
-                            size: size.clamp(15.0, 50.0),
+                            size: size.clamp(15.0, 44.0),
                             emphasized,
                             bg: active_bg,
                         });
@@ -1293,53 +1326,31 @@ fn group_labels_into_cards<'a>(labels: &[LabelCardItem<'a>]) -> Vec<Vec<LabelCar
     cards
 }
 
-fn auto_card_backdrop(
-    text_color: (u8, u8, u8, f32),
-    explicit_bg: Option<(u8, u8, u8, f32)>,
-) -> ((u8, u8, u8), (u8, u8, u8), f32, (u8, u8, u8), Option<(u8, u8, u8)>) {
-    if let Some((r, g, b, a)) = explicit_bg {
-        let luma = 0.2126 * (r as f32 / 255.0)
-            + 0.7152 * (g as f32 / 255.0)
-            + 0.0722 * (b as f32 / 255.0);
-        let bot = (
-            r.saturating_sub(8),
-            g.saturating_sub(8),
-            b.saturating_sub(8),
-        );
-        let border = if luma > 0.6 {
-            (196, 206, 222)
-        } else {
-            (72, 84, 106)
-        };
-        let spec = if luma > 0.6 {
-            Some((255, 255, 255))
-        } else {
-            Some((170, 198, 232))
-        };
-        return ((r, g, b), bot, a.clamp(0.84, 0.95), border, spec);
+#[inline]
+fn spring_entrance(age_s: f32) -> (f32, f32) {
+    let t = (age_s / 0.17).clamp(0.0, 1.0);
+    let alpha = 1.0 - (1.0 - t).powi(3);
+    // Gentle spring overshoot settling cleanly at 1.000 (`PlatterSpring` feel)
+    let c1 = 1.45f32;
+    let c3 = c1 + 1.0;
+    let u = t - 1.0;
+    let back = 1.0 + c3 * u * u * u + c1 * u * u;
+    let scale = 0.94 + 0.06 * back;
+    (alpha, scale)
+}
+
+#[inline]
+fn stroke_playback_progress(points: &[(f32, f32)], age_s: f32) -> f32 {
+    if points.len() <= 1 {
+        return 1.0;
     }
-    let luma = 0.2126 * (text_color.0 as f32 / 255.0).powf(2.2)
-        + 0.7152 * (text_color.1 as f32 / 255.0).powf(2.2)
-        + 0.0722 * (text_color.2 as f32 / 255.0).powf(2.2);
-    if luma < 0.20 {
-        // Dark text -> crisp porcelain light card
-        (
-            (251, 252, 255),
-            (242, 245, 250),
-            0.94,
-            (204, 214, 228),
-            Some((255, 255, 255)),
-        )
-    } else {
-        // Light/colored text -> sleek Skydive dark translucent card
-        (
-            (20, 24, 33),
-            (13, 16, 23),
-            0.90,
-            (66, 78, 100),
-            Some((170, 198, 234)),
-        )
+    let mut len = 0.0f32;
+    for seg in points.windows(2) {
+        len += (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
     }
+    let dur = (0.14 + len / 2800.0).clamp(0.16, 0.34);
+    let t = (age_s / dur).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powf(2.2)
 }
 
 fn read_num(cmd: &Value, keys: &[&str]) -> Option<f32> {
@@ -1475,8 +1486,7 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
         let mut visible = false;
         let mut last_affinity = true;
         let mut last_rev = u64::MAX;
-        let mut canvas: Vec<u32> = Vec::new();
-        let label_font = create_ui_font("Inter", 20.0, win32::FW_SEMIBOLD);
+        let mut d2d: Option<D2dSurface> = None;
 
         loop {
             let mut msg = win32::MSG::default();
@@ -1504,17 +1514,33 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 }
                 let animating = !s.ripples.is_empty()
                     || s.confirm_ring.is_some()
-                    || s.has_active_selection_visual();
+                    || s.has_active_selection_visual()
+                    || s.has_active_primitive_animation();
                 let empty = !s.enabled || s.is_empty();
                 let need_draw = !empty && (animating || s.revision != last_rev);
                 let in_cap = s.in_capture;
                 let rev = s.revision;
                 if need_draw {
+                    let now = Instant::now();
+                    let timed: Vec<(DrawPrimitive, f32)> = s
+                        .primitives
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let age = s
+                                .primitive_times
+                                .get(i)
+                                .map(|t| now.saturating_duration_since(*t).as_secs_f32())
+                                .unwrap_or(1.0);
+                            (p.clone(), age)
+                        })
+                        .collect();
                     Some((
                         empty,
                         in_cap,
                         rev,
-                        s.primitives.clone(),
+                        animating,
+                        timed,
                         s.selection_poly.clone(),
                         if s.has_rotated_cursor() {
                             s.cursor_pos.map(|(x, y, _)| (x, y, s.cursor_angle_deg))
@@ -1525,13 +1551,25 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         s.ripples.clone(),
                     ))
                 } else {
-                    Some((empty, in_cap, rev, Vec::new(), None, None, None, Vec::new()))
+                    Some((
+                        empty,
+                        in_cap,
+                        rev,
+                        animating,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    ))
                 }
             };
 
-            if let Some((empty, in_cap, rev, prims, sel_poly, rot_cursor, ring, ripples)) =
+            let mut frame_animating = false;
+            if let Some((empty, in_cap, rev, animating, timed, sel_poly, rot_cursor, ring, ripples)) =
                 snapshot
             {
+                frame_animating = animating;
                 if in_cap != last_affinity {
                     last_affinity = in_cap;
                     let aff = if in_cap {
@@ -1545,298 +1583,274 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                     if visible {
                         win32::ShowWindow(hwnd, win32::SW_HIDE);
                         visible = false;
-                        canvas.clear();
-                        canvas.shrink_to_fit();
+                        // Release 4K DIB memory when overlay is completely empty
+                        d2d = None;
                     }
                     last_rev = rev;
-                    std::thread::sleep(Duration::from_millis(45));
+                    std::thread::sleep(Duration::from_millis(55));
                     continue;
                 }
 
-                if !prims.is_empty()
+                if !timed.is_empty()
                     || sel_poly.is_some()
                     || rot_cursor.is_some()
                     || ring.is_some()
                     || !ripples.is_empty()
                 {
-                    let w = scr_w as usize;
-                    let h = scr_h as usize;
-                    if canvas.len() != w * h {
-                        canvas.resize(w * h, 0);
-                    } else {
-                        canvas.fill(0);
+                    if d2d.is_none() {
+                        d2d = D2dSurface::new(scr_w, scr_h).ok();
                     }
-
-                    // Pass 1: Background highlighter strokes & platters/shapes
-                    for p in &prims {
-                        if matches!(
-                            p,
-                            DrawPrimitive::BgPolyline { .. }
-                                | DrawPrimitive::Platter { .. }
-                                | DrawPrimitive::Rect { .. }
-                                | DrawPrimitive::Circle { .. }
-                                | DrawPrimitive::Arc { .. }
-                        ) {
-                            render_non_label_primitive(&mut canvas, w, h, p);
+                    if let Some(ref mut surf) = d2d {
+                        if render_overlay_scene_d2d(
+                            surf,
+                            &timed,
+                            sel_poly.as_ref(),
+                            rot_cursor,
+                            ring.as_ref(),
+                            &ripples,
+                        )
+                        .is_ok()
+                        {
+                            if !visible {
+                                win32::ShowWindow(hwnd, win32::SW_SHOWNOACTIVATE);
+                                visible = true;
+                            }
+                            surf.present_to_layered(hwnd, 0, 0);
                         }
                     }
-
-                    // Pass 2: Foreground freehand pen..pen7 strokes
-                    for p in &prims {
-                        if matches!(p, DrawPrimitive::Polyline { .. }) {
-                            render_non_label_primitive(&mut canvas, w, h, p);
-                        }
-                    }
-
-                    // Pass 3: Grouped Skydive-style multi-line Label cards
-                    let labels: Vec<LabelCardItem<'_>> = prims
-                        .iter()
-                        .filter_map(|p| match p {
-                            DrawPrimitive::Label {
-                                x,
-                                y,
-                                text,
-                                color,
-                                size,
-                                emphasized,
-                                bg,
-                                ..
-                            } => Some(LabelCardItem {
-                                x: *x,
-                                y: *y,
-                                text: text.as_str(),
-                                color: *color,
-                                size: *size,
-                                emphasized: *emphasized,
-                                bg: *bg,
-                            }),
-                            _ => None,
-                        })
-                        .collect();
-                    for card in group_labels_into_cards(&labels) {
-                        render_label_card(&mut canvas, w, h, &card, label_font);
-                    }
-
-                    // Pass 4: Selection lasso outline (fades gently over 1.6s)
-                    if let Some((ref poly, ts)) = sel_poly {
-                        let fade = (1.0 - ts.elapsed().as_secs_f32() / 1.6).clamp(0.0, 1.0);
-                        for seg in poly.windows(2) {
-                            draw_segment_aa_alpha(
-                                &mut canvas,
-                                w,
-                                h,
-                                seg[0].0,
-                                seg[0].1,
-                                seg[1].0,
-                                seg[1].1,
-                                2.5,
-                                (56, 189, 248),
-                                0.78 * fade,
-                            );
-                        }
-                    }
-
-                    // Pass 5: Rotated CUA pointer cue (only when `angle != 0`)
-                    if let Some((cx, cy, deg)) = rot_cursor {
-                        draw_rotated_cursor_cue(&mut canvas, w, h, cx, cy, deg);
-                    }
-
-                    // Pass 6: Expanding click ripples
-                    for rip in &ripples {
-                        let t = (rip.started.elapsed().as_secs_f32() / 0.32).clamp(0.0, 1.0);
-                        let radius = 8.0 + t * 28.0;
-                        let alpha = (1.0 - t) * (1.0 - t) * 0.85;
-                        draw_ring_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            rip.screen_x,
-                            rip.screen_y,
-                            radius,
-                            2.5,
-                            rip.color,
-                            alpha,
-                        );
-                        draw_circle_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            rip.screen_x,
-                            rip.screen_y,
-                            3.5 * (1.0 - t),
-                            rip.color.0,
-                            rip.color.1,
-                            rip.color.2,
-                            alpha,
-                        );
-                    }
-
-                    // Pass 7: Active High-Risk Confirm Target Ring (`ClickPausePill` reticle)
-                    if let Some(ref cr) = ring {
-                        let elapsed = cr.started.elapsed().as_secs_f32();
-                        let frac = if cr.duration_ms > 0 {
-                            (1.0 - (elapsed * 1000.0 / cr.duration_ms as f32)).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let pulse = 0.5 + 0.5 * (elapsed * 6.0).sin();
-                        let ring_col = if cr.critical {
-                            (248, 113, 113)
-                        } else {
-                            (251, 191, 36)
-                        };
-                        draw_circle_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            cr.screen_x,
-                            cr.screen_y,
-                            34.0 + pulse * 6.0,
-                            ring_col.0,
-                            ring_col.1,
-                            ring_col.2,
-                            0.14,
-                        );
-                        draw_ring_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            cr.screen_x,
-                            cr.screen_y,
-                            26.0,
-                            3.5,
-                            (30, 41, 59),
-                            0.72,
-                        );
-                        draw_arc_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            cr.screen_x,
-                            cr.screen_y,
-                            26.0,
-                            3.5,
-                            -std::f32::consts::FRAC_PI_2,
-                            std::f32::consts::TAU * frac,
-                            ring_col,
-                            0.98,
-                        );
-                        draw_circle_aa(
-                            &mut canvas,
-                            w,
-                            h,
-                            cr.screen_x,
-                            cr.screen_y,
-                            4.0,
-                            ring_col.0,
-                            ring_col.1,
-                            ring_col.2,
-                            1.0,
-                        );
-                        if !cr.label.trim().is_empty() {
-                            let tw = measure_text_width(label_font, &cr.label).clamp(64, 340) as f32;
-                            let bw = tw + 24.0;
-                            let bh = 30.0;
-                            let bx = (cr.screen_x - bw * 0.5)
-                                .clamp(12.0, (w as f32 - bw - 12.0).max(12.0));
-                            let by = if cr.screen_y + 42.0 + bh < h as f32 - 12.0 {
-                                cr.screen_y + 42.0
-                            } else {
-                                (cr.screen_y - 42.0 - bh).max(12.0)
-                            };
-                            draw_glass_pill(
-                                &mut canvas,
-                                w,
-                                h,
-                                bx,
-                                by,
-                                bw,
-                                bh,
-                                15.0,
-                                (20, 24, 34),
-                                (14, 17, 25),
-                                0.94,
-                                ring_col,
-                                1.3,
-                                Some((255, 255, 255)),
-                            );
-                            crate::ui::render::blend_gdi_text(
-                                &mut canvas,
-                                w,
-                                h,
-                                label_font,
-                                &cr.label,
-                                win32::RECT {
-                                    left: (bx + 10.0) as i32,
-                                    top: by as i32,
-                                    right: (bx + bw - 10.0) as i32,
-                                    bottom: (by + bh) as i32,
-                                },
-                                win32::DT_CENTER
-                                    | win32::DT_VCENTER
-                                    | win32::DT_SINGLELINE
-                                    | win32::DT_NOPREFIX
-                                    | win32::DT_END_ELLIPSIS,
-                                (248, 250, 252),
-                            );
-                        }
-                    }
-
-                    if !visible {
-                        win32::ShowWindow(hwnd, win32::SW_SHOWNOACTIVATE);
-                        visible = true;
-                    }
-                    present_layered_argb(hwnd, 0, 0, scr_w, scr_h, &canvas);
                     last_rev = rev;
                 }
             }
-            std::thread::sleep(Duration::from_millis(28));
+            std::thread::sleep(Duration::from_millis(if frame_animating { 16 } else { 40 }));
         }
     }
 }
 
-fn draw_rotated_cursor_cue(buf: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, deg: f32) {
-    let rad = deg.to_radians();
-    let (s, c) = rad.sin_cos();
-    let rot = |dx: f32, dy: f32| (cx + dx * c - dy * s, cy + dx * s + dy * c);
-    let tip = rot(0.0, 0.0);
-    let left = rot(0.0, 22.0);
-    let right = rot(16.0, 14.0);
-    let tail = rot(9.0, 24.0);
-    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, left.0, left.1, 3.0, (15, 23, 42), 0.85);
-    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, right.0, right.1, 3.0, (15, 23, 42), 0.85);
-    draw_segment_aa_alpha(buf, w, h, tip.0, tip.1, tail.0, tail.1, 2.2, (56, 189, 248), 0.92);
-    draw_circle_aa(buf, w, h, tip.0, tip.1, 3.2, 56, 189, 248, 0.95);
+fn render_overlay_scene_d2d(
+    d2d: &mut D2dSurface,
+    timed: &[(DrawPrimitive, f32)],
+    sel_poly: Option<&(Vec<(f32, f32)>, Instant)>,
+    rot_cursor: Option<(f32, f32, f32)>,
+    ring: Option<&ConfirmTargetRing>,
+    ripples: &[ClickRipple],
+) -> Result<(), String> {
+    let w = d2d.width() as f32;
+    let h = d2d.height() as f32;
+    d2d.begin_draw()?;
+
+    // Pass 1: Background highlighters, frosted platters, and vector highlight shapes
+    for (p, age_s) in timed {
+        if matches!(
+            p,
+            DrawPrimitive::BgPolyline { .. }
+                | DrawPrimitive::Platter { .. }
+                | DrawPrimitive::Rect { .. }
+                | DrawPrimitive::Circle { .. }
+                | DrawPrimitive::Arc { .. }
+        ) {
+            render_non_label_primitive_d2d(d2d, p, *age_s);
+        }
+    }
+
+    // Pass 2: Foreground freehand pen..pen7 smooth Catmull-Rom Bezier strokes
+    for (p, age_s) in timed {
+        if matches!(p, DrawPrimitive::Polyline { .. }) {
+            render_non_label_primitive_d2d(d2d, p, *age_s);
+        }
+    }
+
+    // Pass 3: Official `RasterInkLabelWindows` grouped labels (left-anchored, authentic `bg on/off`)
+    let mut labels: Vec<LabelCardItem<'_>> = Vec::new();
+    let mut label_ages: Vec<f32> = Vec::new();
+    for (p, age_s) in timed {
+        if let DrawPrimitive::Label {
+            x,
+            y,
+            text,
+            color,
+            size,
+            emphasized,
+            bg,
+            ..
+        } = p
+        {
+            labels.push(LabelCardItem {
+                x: *x,
+                y: *y,
+                text: text.as_str(),
+                color: *color,
+                size: *size,
+                emphasized: *emphasized,
+                bg: *bg,
+            });
+            label_ages.push(*age_s);
+        }
+    }
+    let mut cursor_idx = 0usize;
+    for card in group_labels_into_cards(&labels) {
+        let card_age = label_ages
+            .get(cursor_idx)
+            .copied()
+            .unwrap_or(1.0);
+        cursor_idx += card.len();
+        render_label_card_d2d(d2d, w, h, &card, card_age);
+    }
+
+    // Pass 4: Selection lasso outline (smooth Direct2D stroke fading gently over 1.6s)
+    if let Some((ref poly, ts)) = sel_poly {
+        let fade = (1.0 - ts.elapsed().as_secs_f32() / 1.6).clamp(0.0, 1.0);
+        d2d.draw_smooth_ink_stroke(poly, ColorF::rgba(146, 199, 249, 0.85 * fade), 2.2, 1.0);
+    }
+
+    // Pass 5: Official Skydive rotated cursor cue (`CURSOR_PATH`, only when `angle != 0`)
+    if let Some((cx, cy, deg)) = rot_cursor {
+        d2d.draw_official_cursor_cue(cx, cy, 28.0, deg);
+    }
+
+    // Pass 6: Delicate expanding click ripples
+    for rip in ripples {
+        let t = (rip.started.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let radius = 6.0 + ease * 24.0;
+        let alpha = (1.0 - t) * (1.0 - t) * 0.78;
+        d2d.draw_circle(
+            rip.screen_x,
+            rip.screen_y,
+            radius,
+            ColorF::rgba(rip.color.0, rip.color.1, rip.color.2, alpha),
+            2.0,
+        );
+        d2d.fill_circle(
+            rip.screen_x,
+            rip.screen_y,
+            3.0 * (1.0 - ease),
+            ColorF::rgba(rip.color.0, rip.color.1, rip.color.2, alpha),
+        );
+    }
+
+    // Pass 7: Official `ClickPausePillWindows` Confirm Target Reticle
+    if let Some(cr) = ring {
+        let elapsed = cr.started.elapsed().as_secs_f32();
+        let frac = if cr.duration_ms > 0 {
+            (1.0 - (elapsed * 1000.0 / cr.duration_ms as f32)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let pulse = 0.5 + 0.5 * (elapsed * 5.2).sin();
+        let ring_col = if cr.critical {
+            (255, 132, 135) // NoticePill SafetyBlocked #FF8487
+        } else {
+            (146, 199, 249) // ComposerActionFill #92C7F9
+        };
+        d2d.fill_circle(
+            cr.screen_x,
+            cr.screen_y,
+            30.0 + pulse * 5.0,
+            ColorF::rgba(ring_col.0, ring_col.1, ring_col.2, 0.12),
+        );
+        d2d.draw_circle(
+            cr.screen_x,
+            cr.screen_y,
+            23.0,
+            ColorF::rgba(44, 44, 46, 0.65),
+            3.0,
+        );
+        d2d.draw_arc(
+            cr.screen_x,
+            cr.screen_y,
+            23.0,
+            -std::f32::consts::FRAC_PI_2,
+            std::f32::consts::TAU * frac,
+            ColorF::rgba(ring_col.0, ring_col.1, ring_col.2, 0.96),
+            3.0,
+        );
+        d2d.fill_circle(
+            cr.screen_x,
+            cr.screen_y,
+            3.6,
+            ColorF::rgba(ring_col.0, ring_col.1, ring_col.2, 1.0),
+        );
+
+        if !cr.label.trim().is_empty() {
+            let m = d2d.measure_text(&cr.label, 13.0, 500, 320.0, 28.0, false);
+            let bw = (m.width + 24.0).clamp(72.0, 344.0);
+            let bh = 28.0;
+            let bx = (cr.screen_x - bw * 0.5).clamp(16.0, (w - bw - 16.0).max(16.0));
+            let by = if cr.screen_y + 36.0 + bh < h - 16.0 {
+                cr.screen_y + 36.0
+            } else {
+                (cr.screen_y - 36.0 - bh).max(16.0)
+            };
+            d2d.draw_soft_shadow_rounded_rect(bx, by, bw, bh, 14.0, 3.0, 8.0, (0, 0, 0), 0.30);
+            d2d.fill_rounded_rect(bx, by, bw, bh, 14.0, ColorF::rgba(44, 44, 46, 0.92));
+            d2d.draw_rounded_rect(
+                bx + 0.5,
+                by + 0.5,
+                bw - 1.0,
+                bh - 1.0,
+                13.5,
+                ColorF::rgba(255, 255, 255, 0.12),
+                1.0,
+            );
+            d2d.draw_text(
+                &cr.label,
+                bx + 10.0,
+                by,
+                bw - 20.0,
+                bh,
+                13.0,
+                500,
+                ColorF::rgba(245, 245, 247, 0.96),
+                TextAlign::Center,
+                ParagraphAlign::Center,
+                false,
+                true,
+            );
+        }
+    }
+
+    d2d.end_draw()
 }
 
-fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPrimitive) {
+fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s: f32) {
+    let (enter_a, enter_s) = spring_entrance(age_s);
     match prim {
         DrawPrimitive::BgPolyline {
             points,
             stroke,
             width,
             ..
+        } => {
+            let prog = stroke_playback_progress(points, age_s);
+            d2d.draw_smooth_ink_stroke(
+                points,
+                ColorF::rgba(stroke.0, stroke.1, stroke.2, stroke.3.min(0.38)),
+                *width,
+                prog,
+            );
         }
-        | DrawPrimitive::Polyline {
+        DrawPrimitive::Polyline {
             points,
             stroke,
             width,
             ..
         } => {
-            for seg in points.windows(2) {
-                draw_segment_aa_alpha(
-                    buf,
-                    w,
-                    h,
-                    seg[0].0,
-                    seg[0].1,
-                    seg[1].0,
-                    seg[1].1,
-                    *width,
-                    (stroke.0, stroke.1, stroke.2),
-                    stroke.3,
-                );
-            }
+            let prog = stroke_playback_progress(points, age_s);
+            // Soft subtle drop shadow under foreground ink for crisp contrast over any desktop
+            let shadow_pts: Vec<(f32, f32)> =
+                points.iter().map(|&(x, y)| (x, y + 1.4)).collect();
+            d2d.draw_smooth_ink_stroke(
+                &shadow_pts,
+                ColorF::rgba(0, 0, 0, 0.22 * stroke.3),
+                *width + 1.4,
+                prog,
+            );
+            d2d.draw_smooth_ink_stroke(
+                points,
+                ColorF::rgba(stroke.0, stroke.1, stroke.2, stroke.3),
+                *width,
+                prog,
+            );
         }
         DrawPrimitive::Rect {
             x1,
@@ -1849,28 +1863,35 @@ fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPr
             radius,
             ..
         } => {
-            let pw = (x2 - x1).max(2.0);
-            let ph = (y2 - y1).max(2.0);
+            let cx = (x1 + x2) * 0.5;
+            let cy = (y1 + y2) * 0.5;
+            let pw = (x2 - x1).abs().max(2.0) * enter_s;
+            let ph = (y2 - y1).abs().max(2.0) * enter_s;
+            let rx = cx - pw * 0.5;
+            let ry = cy - ph * 0.5;
             if let Some((r, g, b, a)) = fill {
-                draw_glass_pill(
-                    buf,
-                    w,
-                    h,
-                    *x1,
-                    *y1,
+                d2d.fill_rounded_rect(rx, ry, pw, ph, *radius, ColorF::rgba(*r, *g, *b, a * enter_a));
+            }
+            if let Some((r, g, b, a)) = stroke {
+                // Soft subtle outer glow + crisp rounded vector border
+                d2d.draw_rounded_rect(
+                    rx,
+                    ry,
                     pw,
                     ph,
                     *radius,
-                    (*r, *g, *b),
-                    (*r, *g, *b),
-                    *a,
-                    (*r, *g, *b),
-                    0.0,
-                    None,
+                    ColorF::rgba(*r, *g, *b, a * enter_a * 0.16),
+                    *width + 4.0,
                 );
-            }
-            if let Some((r, g, b, a)) = stroke {
-                draw_stroke_pill_only(buf, w, h, *x1, *y1, pw, ph, *radius, (*r, *g, *b), *width, *a);
+                d2d.draw_rounded_rect(
+                    rx,
+                    ry,
+                    pw,
+                    ph,
+                    *radius,
+                    ColorF::rgba(*r, *g, *b, a * enter_a),
+                    *width,
+                );
             }
         }
         DrawPrimitive::Platter {
@@ -1882,27 +1903,68 @@ fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPr
             radius,
             ..
         } => {
-            let pw = (x2 - x1).max(4.0);
-            let ph = (y2 - y1).max(4.0);
-            draw_glass_pill(
-                buf,
-                w,
-                h,
-                *x1,
-                *y1,
+            let cx = (x1 + x2) * 0.5;
+            let cy = (y1 + y2) * 0.5;
+            let pw = (x2 - x1).abs().max(4.0) * enter_s;
+            let ph = (y2 - y1).abs().max(4.0) * enter_s;
+            let rx = cx - pw * 0.5;
+            let ry = cy - ph * 0.5;
+            let luma = 0.2126 * (tint.0 as f32 / 255.0)
+                + 0.7152 * (tint.1 as f32 / 255.0)
+                + 0.0722 * (tint.2 as f32 / 255.0);
+            let is_light = luma > 0.62;
+            let top_col = if is_light {
+                (tint.0, tint.1, tint.2)
+            } else {
+                (tint.0.max(42), tint.1.max(42), tint.2.max(44))
+            };
+            let bot_col = (
+                top_col.0.saturating_sub(6),
+                top_col.1.saturating_sub(6),
+                top_col.2.saturating_sub(6),
+            );
+            d2d.draw_soft_shadow_rounded_rect(
+                rx,
+                ry,
                 pw,
                 ph,
                 *radius,
-                (tint.0, tint.1, tint.2),
-                (
-                    tint.0.saturating_sub(10),
-                    tint.1.saturating_sub(10),
-                    tint.2.saturating_sub(10),
-                ),
-                tint.3,
-                (148, 163, 184),
-                1.2,
-                Some((255, 255, 255)),
+                4.0,
+                11.0,
+                (0, 0, 0),
+                if is_light { 0.16 } else { 0.30 } * enter_a,
+            );
+            d2d.fill_rounded_rect_linear_gradient(
+                rx,
+                ry,
+                pw,
+                ph,
+                *radius,
+                Point2F { x: 0.0, y: ry },
+                Point2F { x: 0.0, y: ry + ph },
+                &[
+                    GradientStop {
+                        position: 0.0,
+                        color: ColorF::rgba(top_col.0, top_col.1, top_col.2, tint.3 * enter_a),
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: ColorF::rgba(bot_col.0, bot_col.1, bot_col.2, tint.3 * enter_a),
+                    },
+                ],
+            );
+            d2d.draw_rounded_rect(
+                rx + 0.5,
+                ry + 0.5,
+                pw - 1.0,
+                ph - 1.0,
+                (*radius - 0.5).max(0.0),
+                if is_light {
+                    ColorF::rgba(0, 0, 0, 0.09 * enter_a)
+                } else {
+                    ColorF::rgba(255, 255, 255, 0.10 * enter_a)
+                },
+                1.0,
             );
         }
         DrawPrimitive::Circle {
@@ -1914,11 +1976,19 @@ fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPr
             width,
             ..
         } => {
+            let rr = (*r * enter_s).max(1.5);
             if let Some((cr, cg, cb, a)) = fill {
-                draw_circle_aa(buf, w, h, *cx, *cy, *r, *cr, *cg, *cb, *a);
+                d2d.fill_circle(*cx, *cy, rr, ColorF::rgba(*cr, *cg, *cb, a * enter_a));
             }
             if let Some((cr, cg, cb, a)) = stroke {
-                draw_ring_aa(buf, w, h, *cx, *cy, *r, *width, (*cr, *cg, *cb), *a);
+                d2d.draw_circle(
+                    *cx,
+                    *cy,
+                    rr,
+                    ColorF::rgba(*cr, *cg, *cb, a * enter_a * 0.16),
+                    *width + 4.0,
+                );
+                d2d.draw_circle(*cx, *cy, rr, ColorF::rgba(*cr, *cg, *cb, a * enter_a), *width);
             }
         }
         DrawPrimitive::Arc {
@@ -1931,156 +2001,273 @@ fn render_non_label_primitive(buf: &mut [u32], w: usize, h: usize, prim: &DrawPr
             width,
             ..
         } => {
+            let rr = (*r * enter_s).max(1.5);
             let s0 = start_deg.to_radians();
             let sweep = (end_deg - start_deg).to_radians();
-            draw_arc_aa(
-                buf,
-                w,
-                h,
+            d2d.draw_arc(
                 *cx,
                 *cy,
-                *r,
-                *width,
+                rr,
                 s0,
                 sweep,
-                (stroke.0, stroke.1, stroke.2),
-                stroke.3,
+                ColorF::rgba(stroke.0, stroke.1, stroke.2, stroke.3 * enter_a),
+                *width,
             );
         }
         DrawPrimitive::Label { .. } => {}
     }
 }
 
-fn render_label_card(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
+/// Official `RasterInkLabelWindows` card renderer:
+/// - Left-anchored at `(first.x, first.y)` matching official Skydive & model `eraser` sweeps
+/// - When `bg off`: pure crisp DirectWrite typography with subtle legibility shadow (NO unwanted box!)
+/// - When `bg on [COLOR]`: sleek tight-padded flat-matte neutral pill (`#1C1C1E` / `#FCFCFC`), zero neon border!
+fn render_label_card_d2d(
+    d2d: &D2dSurface,
+    screen_w: f32,
+    screen_h: f32,
     card: &[LabelCardItem<'_>],
-    default_font: win32::HFONT,
+    age_s: f32,
 ) {
     let Some(first) = card.first() else {
         return;
     };
+    let (enter_a, _enter_s) = spring_entrance(age_s);
     let size = first.size;
-    let custom = if (size - 20.0).abs() > 2.0 || first.emphasized {
-        Some(create_ui_font(
-            "Inter",
-            size,
-            if first.emphasized {
-                win32::FW_BOLD
-            } else {
-                win32::FW_SEMIBOLD
-            },
-        ))
-    } else {
-        None
-    };
-    let font = custom.unwrap_or(default_font);
-    let max_text_w = ((w as f32 * 0.44).round() as i32)
-        .clamp(320, (w as i32 - 96).max(320));
-    let pad_x = (size * 0.72).clamp(14.0, 28.0);
-    let pad_y = (size * 0.48).clamp(10.0, 20.0);
-    let line_gap = (size * 0.24).clamp(4.0, 12.0);
+    let weight = if first.emphasized { 600u32 } else { 500u32 };
+    let max_text_w = (screen_w * 0.42).clamp(280.0, (screen_w - 64.0).max(280.0));
+    let has_bg = first.bg.is_some();
+    let pad_x = if has_bg { (size * 0.54).clamp(11.0, 18.0) } else { 0.0 };
+    let pad_y = if has_bg { (size * 0.34).clamp(6.0, 12.0) } else { 0.0 };
+    let line_gap = (size * 0.22).clamp(4.0, 10.0);
 
-    let mut measured_lines: Vec<(&LabelCardItem<'_>, i32, i32)> = Vec::with_capacity(card.len());
-    let mut content_w = 48i32;
-    let mut total_text_h = 0i32;
+    let mut measured: Vec<(&LabelCardItem<'_>, f32, f32, bool)> = Vec::with_capacity(card.len());
+    let mut content_w = 24.0f32;
+    let mut total_text_h = 0.0f32;
 
     for (idx, item) in card.iter().enumerate() {
-        let single_w = measure_text_width(font, item.text).max(24);
-        let (lw, lh) = if single_w > max_text_w {
-            let wh = measure_wrapped_text_height(font, item.text, max_text_w)
-                .max((size * 1.32).round() as i32);
-            (max_text_w, wh)
+        let single = d2d.measure_text(item.text, size, weight, max_text_w * 2.0, size * 2.0, false);
+        let (lw, lh, wrapped) = if single.width > max_text_w {
+            let wm = d2d.measure_text(item.text, size, weight, max_text_w, screen_h * 0.4, true);
+            (
+                wm.width.clamp(24.0, max_text_w),
+                wm.height.max(size * 1.3),
+                true,
+            )
         } else {
-            (single_w, (size * 1.28).round().max(18.0) as i32)
+            (single.width.max(18.0), single.height.max(size * 1.25), false)
         };
         content_w = content_w.max(lw);
         if idx > 0 {
-            total_text_h += line_gap.round() as i32;
+            total_text_h += line_gap;
         }
         total_text_h += lh;
-        measured_lines.push((item, lw, lh));
+        measured.push((item, lw, lh, wrapped));
     }
 
-    let bw = content_w as f32 + pad_x * 2.0;
-    let bh = total_text_h as f32 + pad_y * 2.0;
-    let radius = (size * 0.56).clamp(12.0, 22.0).min(bh * 0.46);
-    let bx = (first.x - bw * 0.5).clamp(16.0, (w as f32 - bw - 16.0).max(16.0));
+    let bw = content_w + pad_x * 2.0;
+    let bh = total_text_h + pad_y * 2.0;
+    // Left-anchored at `first.x` (matches official `text1 X,Y:TEXT` and `eraser` sweeps), clamped to viewport
+    let bx = (first.x - pad_x).clamp(20.0, (screen_w - bw - 20.0).max(20.0));
     let by = if card.len() == 1 {
-        (first.y - bh * 0.5).clamp(16.0, (h as f32 - bh - 16.0).max(16.0))
+        (first.y - bh * 0.5).clamp(20.0, (screen_h - bh - 20.0).max(20.0))
     } else {
-        (first.y - pad_y - size * 0.5).clamp(16.0, (h as f32 - bh - 16.0).max(16.0))
+        (first.y - pad_y - size * 0.55).clamp(20.0, (screen_h - bh - 20.0).max(20.0))
     };
 
-    let (fill_top, fill_bot, fill_alpha, border_col, specular) =
-        auto_card_backdrop(first.color, first.bg);
-
-    draw_colored_shadow_pill(
-        buf,
-        w,
-        h,
-        bx,
-        by,
-        bw,
-        bh,
-        radius,
-        (size * 0.16).clamp(3.0, 8.0),
-        (size * 0.45).clamp(8.0, 18.0),
-        (6, 10, 18),
-        0.24,
-    );
-    draw_glass_pill(
-        buf,
-        w,
-        h,
-        bx,
-        by,
-        bw,
-        bh,
-        radius,
-        fill_top,
-        fill_bot,
-        fill_alpha,
-        border_col,
-        1.0,
-        specular,
-    );
-
-    let multi = card.len() > 1;
-    let mut cur_y = by + pad_y;
-    for (item, _lw, lh) in measured_lines {
-        let is_wrapped = measure_text_width(font, item.text) > max_text_w;
-        let rect = win32::RECT {
-            left: (bx + pad_x).round() as i32,
-            top: cur_y.round() as i32,
-            right: (bx + bw - pad_x).round() as i32,
-            bottom: (cur_y + lh as f32 + 4.0).round() as i32,
-        };
-        let fmt = if is_wrapped {
-            win32::DT_WORDBREAK | win32::DT_NOPREFIX
-        } else if multi {
-            win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX
-        } else {
-            win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX
-        };
-        blend_gdi_text_alpha(
-            buf,
-            w,
-            h,
-            font,
-            item.text,
-            rect,
-            fmt,
-            (item.color.0, item.color.1, item.color.2),
-            item.color.3,
+    if let Some((br, bg_g, bb, ba)) = first.bg {
+        let radius = (size * 0.42).clamp(8.0, 14.0).min(bh * 0.45);
+        let bg_luma = 0.2126 * (br as f32 / 255.0)
+            + 0.7152 * (bg_g as f32 / 255.0)
+            + 0.0722 * (bb as f32 / 255.0);
+        let is_light_bg = bg_luma > 0.60;
+        // Soft neutral elevation shadow + clean flat-matte pill (`ComposerMaterial` aesthetic)
+        d2d.draw_soft_shadow_rounded_rect(
+            bx,
+            by,
+            bw,
+            bh,
+            radius,
+            3.0,
+            9.0,
+            (0, 0, 0),
+            if is_light_bg { 0.16 } else { 0.28 } * enter_a,
         );
-        cur_y += lh as f32 + line_gap;
+        d2d.fill_rounded_rect(
+            bx,
+            by,
+            bw,
+            bh,
+            radius,
+            ColorF::rgba(br, bg_g, bb, ba.clamp(0.84, 0.94) * enter_a),
+        );
+        d2d.draw_rounded_rect(
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            (radius - 0.5).max(0.0),
+            if is_light_bg {
+                ColorF::rgba(0, 0, 0, 0.08 * enter_a)
+            } else {
+                ColorF::rgba(255, 255, 255, 0.09 * enter_a)
+            },
+            1.0,
+        );
     }
 
-    if let Some(f) = custom {
-        crate::ui::render::delete_ui_font(f);
+    let mut cur_y = by + pad_y;
+    for (item, _lw, lh, wrapped) in measured {
+        let tx = bx + pad_x;
+        let tw = content_w + 4.0;
+        let th = lh + 4.0;
+        if !has_bg {
+            // Soft radial legibility halo + gentle vertical shadow when floating directly over desktop (`bg off`)
+            let text_luma = 0.2126 * (item.color.0 as f32 / 255.0)
+                + 0.7152 * (item.color.1 as f32 / 255.0)
+                + 0.0722 * (item.color.2 as f32 / 255.0);
+            let (sh_rgb, soft_a, drop_a) = if text_luma < 0.28 {
+                ((255, 255, 255), 0.42, 0.72)
+            } else {
+                ((12, 14, 18), 0.34, 0.68)
+            };
+            for &(ox, oy, a) in &[
+                (-0.8f32, 0.0f32, soft_a),
+                (0.8, 0.0, soft_a),
+                (0.0, -0.8, soft_a),
+                (0.0, 1.5, drop_a),
+            ] {
+                d2d.draw_text(
+                    item.text,
+                    tx + ox,
+                    cur_y + oy,
+                    tw,
+                    th,
+                    size,
+                    weight,
+                    ColorF::rgba(sh_rgb.0, sh_rgb.1, sh_rgb.2, a * enter_a),
+                    TextAlign::Leading,
+                    ParagraphAlign::Near,
+                    wrapped,
+                    false,
+                );
+            }
+        }
+        d2d.draw_text(
+            item.text,
+            tx,
+            cur_y,
+            tw,
+            th,
+            size,
+            weight,
+            ColorF::rgba(item.color.0, item.color.1, item.color.2, item.color.3 * enter_a),
+            TextAlign::Leading,
+            ParagraphAlign::Near,
+            wrapped,
+            false,
+        );
+        cur_y += lh + line_gap;
     }
+}
+
+/// Renders a standalone 1280×720 showcase PNG of all official Skydive annotation primitives
+/// (`bg on/off` `text1`, smooth Catmull-Rom `pen` strokes, `bg` highlighter, `box`, `platter`,
+/// rotated `CUACursor`, and `ClickPausePill` confirm reticle) for visual inspection.
+pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
+    let w = 1280i32;
+    let h = 720i32;
+    let mut surf = D2dSurface::new(w, h)?;
+    let ctrl = OverlayController::new();
+
+    // 1. Background soft highlighter + frosted platter
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["110,175"]}),
+        None, w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"down","color":"yellow","size":28,"points":[]}),
+        None, w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["260,170","430,178"]}),
+        None, w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"up","points":[]}),
+        None, w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"platter","x1":84,"y1":245,"x2":510,"y2":370,"tint":"#2C2C2EE6","radius":16}),
+        Some("p_1"), w, h, 0, 0, w, h,
+    );
+    // 2. Highlight box + smooth Catmull-Rom pen circle & underline
+    ctrl.apply_command_to_scene(
+        &json!({"type":"box","x1":660,"y1":115,"x2":1080,"y2":245,"color":"blue","width":3.0,"radius":12.0}),
+        Some("b_1"), w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"pen","color":"orange","size":5.0,"points":["710,335","760,310","840,308","915,328","925,365","875,392","775,395","712,370","710,335"]}),
+        Some("pen_1"), w, h, 0, 0, w, h,
+    );
+    // 3. `bg on black` sleek multi-line `text1` card (left-anchored)
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"on","color":"black","points":[]}),
+        None, w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["110,515"],"text":"你好，我在听。正在检查 task.md 的内容"}),
+        Some("t_1"), w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["110,547"],"text":"已完成重命名，下一步需要我继续整理吗？"}),
+        Some("t_2"), w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"bg","gesture":"off","points":[]}),
+        None, w, h, 0, 0, w, h,
+    );
+    // 4. `bg off` pure floating text1 (NO dark box!)
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["115,174"],"text":"无底框浮动标注 (bg off · DirectWrite 抗锯齿)"}),
+        Some("t_3"), w, h, 0, 0, w, h,
+    );
+    ctrl.apply_command_to_scene(
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":20.0,"points":["108,298"],"text":"Platter 磨砂背板 · 支持平滑圆角与柔和投影"}),
+        Some("t_4"), w, h, 0, 0, w, h,
+    );
+
+    let timed: Vec<(DrawPrimitive, f32)> = ctrl
+        .scene
+        .lock()
+        .unwrap()
+        .primitives
+        .iter()
+        .cloned()
+        .map(|p| (p, 1.0))
+        .collect();
+    let ring = ConfirmTargetRing {
+        screen_x: 870.0,
+        screen_y: 525.0,
+        label: "确认点击「保存并重命名」".to_string(),
+        started: Instant::now() - Duration::from_millis(800),
+        duration_ms: 3000,
+        critical: false,
+    };
+    render_overlay_scene_d2d(
+        &mut surf,
+        &timed,
+        None,
+        Some((995.0, 355.0, 15.0)),
+        Some(&ring),
+        &[],
+    )?;
+    let bg = if theme == "light" {
+        (242, 244, 248)
+    } else {
+        (28, 32, 38)
+    };
+    crate::media::capture::save_bgra_composited_png(path, surf.pixels(), w as usize, h as usize, bg)
 }
 
 fn peek_msg(msg: &mut win32::MSG) -> bool {
