@@ -1011,6 +1011,12 @@ pub async fn run_session(
             .await
         {
             Ok(ans) => {
+                if mem_opt.as_ref().is_some_and(|m| m.is_official_shared()) {
+                    let key = task_memory::namespace_for_auth(&fb);
+                    if let Ok(mut store) = shared_state.store.lock() {
+                        store.ensure_official_skydive_account_key(&key);
+                    }
+                }
                 active_memory = mem_opt;
                 (
                     ans,
@@ -1101,6 +1107,11 @@ pub async fn run_session(
                 Ok(ans) => {
                     if let Ok(mut store) = shared_state.store.lock() {
                         store.mark_used(&acct.id);
+                        if mem_opt.as_ref().is_some_and(|m| m.is_official_shared()) {
+                            store.ensure_official_skydive_account_key(
+                                &task_memory::namespace_for_auth(&codex_auth),
+                            );
+                        }
                     }
                     active_memory = mem_opt;
                     chosen_ans = Some(ans);
@@ -1156,6 +1167,11 @@ pub async fn run_session(
                     if let Some(ans2) = retry_ok {
                         if let Ok(mut store) = shared_state.store.lock() {
                             store.mark_used(&acct.id);
+                            if retry_mem.as_ref().is_some_and(|m| m.is_official_shared()) {
+                                store.ensure_official_skydive_account_key(
+                                    &task_memory::namespace_for_auth(&acct.to_codex_auth()),
+                                );
+                            }
                         }
                         active_memory = retry_mem;
                         chosen_ans = Some(ans2);
@@ -2003,9 +2019,14 @@ pub async fn run_session(
     });
 
     let mut accumulator = CommandAccumulator::default();
-    let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
+    // Kick off an immediate WebRTC stats snapshot so real RTT appears on the floating pill
+    // within ~0.5s of connecting instead of waiting two full 2s intervals (4s).
+    rtc.request_stats();
+    let mut stats_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(450),
+        Duration::from_secs(2),
+    );
     let mut audio_observation_ticks=0u64;
-    stats_tick.tick().await;
     let tab_cache=Arc::new(std::sync::Mutex::new(None::<(Instant,Value)>));
     let tab_busy=Arc::new(AtomicBool::new(false));
     let mut ctx_tick = tokio::time::interval(Duration::from_millis(450));

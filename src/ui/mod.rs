@@ -557,14 +557,15 @@ impl AppState {
                 if !working_title.is_empty() {
                     return Some((NoticeStyle::LiveTask, working_title.clone(), None, false));
                 }
-                let mut s = if *rtt_ms > 0.5 {
-                    format!("Listening · {:.0}ms", rtt_ms)
+                let mut s = if !action.is_empty() {
+                    format!("Listening · {}", action)
+                } else if *rtt_ms > 0.5 || status == "Live" {
+                    "Listening".to_string()
                 } else {
                     status.clone()
                 };
-                if !action.is_empty() {
-                    s.push_str(" · ");
-                    s.push_str(action);
+                if s.is_empty() {
+                    s = "Listening".to_string();
                 }
                 Some((NoticeStyle::LiveTask, s, None, false))
             }
@@ -1250,8 +1251,10 @@ impl AppState {
                 }
                 UiEvent::Stats { rtt_ms: rtt, .. } => {
                     if let UiPhase::Live { rtt_ms, .. } = &mut self.phase {
-                        *rtt_ms = rtt;
-                        self.dirty = true;
+                        if rtt > 0.5 || *rtt_ms <= 0.5 {
+                            *rtt_ms = rtt;
+                            self.dirty = true;
+                        }
                     }
                 }
                 UiEvent::Finished(msg) => {
@@ -1335,6 +1338,10 @@ impl AppState {
         // ------------------------------------------------------------------
         // 1. Bottom Dynamic Pill (`TaskPill.xaml` / `NoticePill.xaml` — exact 28 DIP)
         // ------------------------------------------------------------------
+        let live_rtt_opt = match self.phase {
+            UiPhase::Live { rtt_ms, .. } => Some(rtt_ms),
+            _ => None,
+        };
         if let Some((ref style, ref text, act_label, can_dismiss)) = notice_opt {
             let font_sz = 11.5 * s;
             let is_blocked = *style == NoticeStyle::SafetyBlocked;
@@ -1346,18 +1353,47 @@ impl AppState {
             } else {
                 0.0
             };
+            let rtt_text_opt = live_rtt_opt.map(format_live_rtt_badge);
+            let rtt_w = if let Some(ref rt) = rtt_text_opt {
+                let rm = d2d.measure_text(rt, 10.5 * s, 600, 72.0 * s, 18.0 * s, false);
+                (rm.width / s + 16.0).clamp(40.0, 66.0)
+            } else {
+                0.0
+            };
             let act_w = if let Some(lbl) = act_label {
                 let m = d2d.measure_text(lbl, 11.0 * s, 600, 90.0 * s, 20.0 * s, false);
                 (m.width / s + 20.0).clamp(42.0, 72.0)
             } else {
                 0.0
             };
-            let dis_w = if can_dismiss { 20.0 } else { 0.0 };
-            let right_pad = if act_label.is_some() || can_dismiss { 6.0 } else { 12.0 };
-            let gap_after_text = if act_label.is_some() || can_dismiss { 8.0 } else { 0.0 };
+            let dis_w = if can_dismiss { 22.0 } else { 0.0 };
+            let rtt_gap = if rtt_w > 0.0 && act_label.is_some() {
+                5.0
+            } else {
+                0.0
+            };
+            let right_pad = if act_label.is_some() || can_dismiss || rtt_w > 0.0 {
+                7.0
+            } else {
+                12.0
+            };
+            let gap_after_text = if act_label.is_some() || can_dismiss || rtt_w > 0.0 {
+                8.0
+            } else {
+                0.0
+            };
 
             let max_pill_w = TOP_W;
-            let reserved = left_pad + icon_w + blocked_tag_w + gap_after_text + act_w + dis_w + right_pad + 4.0;
+            let reserved = left_pad
+                + icon_w
+                + blocked_tag_w
+                + gap_after_text
+                + rtt_w
+                + rtt_gap
+                + act_w
+                + dis_w
+                + right_pad
+                + 4.0;
             let max_text_w = (max_pill_w - reserved).max(60.0);
             let tm = d2d.measure_text(text, font_sz, 500, max_text_w * s, BOT_H * s, false);
             let text_w = (tm.width / s + 2.0).min(max_text_w).max(48.0);
@@ -1649,6 +1685,50 @@ impl AppState {
                     11.0 * s,
                     600,
                     ColorF::rgba(pal.accent_text.0, pal.accent_text.1, pal.accent_text.2, 1.0),
+                    TextAlign::Center,
+                    ParagraphAlign::Center,
+                    false,
+                    false,
+                );
+                cur_right -= rtt_gap;
+            }
+            if let (Some(rtt_val), Some(ref rtt_lbl)) = (live_rtt_opt, rtt_text_opt) {
+                let bh = 18.0;
+                let bw = rtt_w;
+                cur_right -= bw;
+                let by = BOT_Y + (BOT_H - bh) * 0.5;
+                let dot_rgb = live_rtt_dot_color(rtt_val);
+                let chip_bg = if pal.dark {
+                    ColorF::rgba(255, 255, 255, 0.08)
+                } else {
+                    ColorF::rgba(0, 0, 0, 0.06)
+                };
+                let chip_txt = if rtt_val > 0.5 {
+                    ColorF::rgba(pal.text_primary.0, pal.text_primary.1, pal.text_primary.2, 0.88)
+                } else {
+                    ColorF::rgba(
+                        pal.text_secondary.0,
+                        pal.text_secondary.1,
+                        pal.text_secondary.2,
+                        0.72,
+                    )
+                };
+                d2d.fill_rounded_rect(cur_right * s, by * s, bw * s, bh * s, 9.0 * s, chip_bg);
+                d2d.fill_circle(
+                    (cur_right + 7.0) * s,
+                    (by + bh * 0.5) * s,
+                    2.4 * s,
+                    ColorF::rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 0.95),
+                );
+                d2d.draw_text(
+                    rtt_lbl,
+                    (cur_right + 11.5) * s,
+                    by * s,
+                    (bw - 14.5) * s,
+                    bh * s,
+                    10.5 * s,
+                    600,
+                    chip_txt,
                     TextAlign::Center,
                     ParagraphAlign::Center,
                     false,
@@ -2810,6 +2890,26 @@ unsafe extern "system" fn main_wnd_proc(
     win32::DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn format_live_rtt_badge(rtt_ms: f64) -> String {
+    if rtt_ms > 0.5 && rtt_ms.is_finite() {
+        format!("{:.0}ms", rtt_ms.min(9999.0))
+    } else {
+        "--ms".to_string()
+    }
+}
+
+fn live_rtt_dot_color(rtt_ms: f64) -> (u8, u8, u8) {
+    if !rtt_ms.is_finite() || rtt_ms <= 0.5 {
+        (148, 163, 184) // Neutral slate while waiting for initial ICE RTT sample
+    } else if rtt_ms < 160.0 {
+        (52, 211, 153) // Healthy green
+    } else if rtt_ms < 320.0 {
+        (251, 191, 36) // Moderate amber
+    } else {
+        (255, 132, 135) // High latency coral
+    }
+}
+
 fn shorten_error(msg: &str) -> String {
     let first_line = msg.lines().next().unwrap_or(msg).trim();
     if first_line.chars().count() > 44 {
@@ -2879,5 +2979,19 @@ mod tests {
         // Bottom anchors stay cleanly above the taskbar work area bottom (including TaskPill)
         let bot_pill_bottom = bot_right.1 + (BOT_Y + BOT_H).round() as i32;
         assert!(bot_pill_bottom < work.bottom);
+    }
+
+    #[test]
+    fn live_rtt_badge_always_formats_and_colors_latency() {
+        assert_eq!(format_live_rtt_badge(0.0), "--ms");
+        assert_eq!(format_live_rtt_badge(f64::NAN), "--ms");
+        assert_eq!(format_live_rtt_badge(48.4), "48ms");
+        assert_eq!(format_live_rtt_badge(245.7), "246ms");
+        assert_eq!(format_live_rtt_badge(12000.0), "9999ms");
+
+        assert_eq!(live_rtt_dot_color(0.0), (148, 163, 184));
+        assert_eq!(live_rtt_dot_color(85.0), (52, 211, 153));
+        assert_eq!(live_rtt_dot_color(210.0), (251, 191, 36));
+        assert_eq!(live_rtt_dot_color(420.0), (255, 132, 135));
     }
 }

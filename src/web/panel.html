@@ -870,7 +870,7 @@
           <label class="check-row"><input id="set-show-ann" type="checkbox" checked> 启用全屏 DrawingScene / RasterInk 视觉标注叠加层</label>
           <label class="check-row"><input id="set-ann-capture" type="checkbox" checked> 允许标注叠加层进入推流画面（对齐官方 <code>WDA_NONE</code> 自检机制）</label>
           <label class="check-row"><input id="set-task-memory" type="checkbox" checked> 启用官方原生任务记忆协议（<code>Task Memory</code>；关闭后仍保留本地 <code>memory.md</code> / <code>preferences.md</code> 注入）</label>
-          <label class="check-row"><input id="set-share-official-db" type="checkbox"> 双向共用原生 Skydive 任务库（<code>~/.codex/skydive/tasks/.../primary.sqlite3</code>，自动绑定当前主账号并首次自动备份）</label>
+          <label class="check-row"><input id="set-share-official-db" type="checkbox" checked> 双向共用原生 Skydive 任务库（<code>~/.codex/skydive/tasks/.../primary.sqlite3</code>，默认开启并自动绑定当前主账号，首次写入前自动备份）</label>
           <div style="margin-block-start:12px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--surface-2);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <div>
               <div style="font-size:12.5px;font-weight:700">管理员权限 (Windows UIPI) <span id="elev-badge" class="badge" style="margin-inline-start:6px">检测中…</span></div>
@@ -1419,7 +1419,7 @@
       $('set-show-ann').checked = s.show_annotations !== false;
       $('set-ann-capture').checked = s.annotations_in_capture !== false;
       $('set-task-memory').checked = s.task_memory_enabled !== false;
-      $('set-share-official-db').checked = !!s.share_official_skydive_db;
+      $('set-share-official-db').checked = s.share_official_skydive_db !== false;
       const spMap = { high_risk: '高危弹窗审核', strict: '严格全量审核', server_only: '仅服务端确认' };
       $('kpi-safety').textContent = spMap[s.safety_policy] || s.safety_policy;
     }

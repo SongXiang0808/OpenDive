@@ -65,7 +65,7 @@ pub struct AppSettings {
     /// Enable official Skydive native Client-Side Task Memory protocol (Beta)
     pub task_memory_enabled: bool,
     /// Bidirectionally share official Skydive's `primary.sqlite3` (v4) for the bound account
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub share_official_skydive_db: bool,
     /// Optional explicit path to official Skydive `primary.sqlite3` (`None` = auto-detect)
     #[serde(default)]
@@ -103,7 +103,7 @@ impl Default for AppSettings {
             show_annotations: true,
             annotations_in_capture: true,
             task_memory_enabled: true,
-            share_official_skydive_db: false,
+            share_official_skydive_db: true,
             official_skydive_db_path: None,
             official_skydive_account_key: None,
         }
@@ -483,6 +483,25 @@ impl AccountStore {
         self.settings = next;
         self.save_settings()?;
         Ok(self.settings.clone())
+    }
+
+    /// Auto-binds the first connected account's memory namespace when sharing official
+    /// Skydive's `primary.sqlite3` by default, preventing multi-account cross-writes.
+    pub fn ensure_official_skydive_account_key(&mut self, key: &str) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || !self.settings.share_official_skydive_db {
+            return;
+        }
+        let already_bound = self
+            .settings
+            .official_skydive_account_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !already_bound {
+            self.settings.official_skydive_account_key = Some(trimmed.to_string());
+            let _ = self.save_settings();
+        }
     }
 
     fn save_accounts(&self) -> Result<(), String> {
@@ -1344,5 +1363,19 @@ mod tests {
         assert!(masked.ends_with("1234"));
         assert!(masked.contains('…'));
         assert!(!masked.contains("payload"));
+    }
+
+    #[test]
+    fn test_app_settings_defaults_official_skydive_memory_sharing_on() {
+        assert!(AppSettings::default().task_memory_enabled);
+        assert!(AppSettings::default().share_official_skydive_db);
+
+        let from_empty: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(from_empty.task_memory_enabled);
+        assert!(from_empty.share_official_skydive_db);
+
+        let explicit_off: AppSettings =
+            serde_json::from_str(r#"{"share_official_skydive_db": false}"#).unwrap();
+        assert!(!explicit_off.share_official_skydive_db);
     }
 }
