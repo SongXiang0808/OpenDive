@@ -2,6 +2,8 @@
 //! glass/gradient surfaces, theme palettes, multi-line GDI luminance text blender, and audio chimes.
 //! Zero heavy graphics crate bloat; guarantees crisp alpha on high-DPI layered Win32 windows.
 
+#![allow(dead_code)]
+
 use crate::platform::win32;
 use std::collections::HashMap;
 use std::ptr;
@@ -359,58 +361,58 @@ impl ThemePalette {
         }
     }
 
-    /// Midnight Obsidian Glass palette inspired by official Skydive `ComposerMaterial.xaml` Default theme.
+    /// Neutral Frosted Charcoal palette matching official Skydive `ComposerMaterial.xaml` Default theme.
     pub fn dark() -> Self {
         Self {
             dark: true,
-            pill_bg_top: (26, 30, 39),
-            pill_bg_bot: (18, 21, 28),
-            pill_alpha: 0.96,
-            pill_border: (66, 77, 98),
-            pill_specular: (154, 186, 232),
-            text_primary: (241, 245, 249),
-            text_secondary: (176, 189, 208),
-            text_muted: (122, 136, 158),
-            surface_btn: (36, 42, 54),
-            surface_btn_hover: (49, 58, 74),
-            accent: (78, 178, 250),
-            accent_hover: (110, 196, 255),
-            accent_text: (12, 24, 38),
-            accent_soft_bg: (27, 52, 82),
-            stop_bg: (236, 238, 242),
-            stop_bg_hover: (212, 216, 224),
-            stop_glyph: (24, 26, 32),
-            edit_bg_bgr: 0x001F_1A15, // RGB(21, 26, 31)
-            edit_fg_bgr: 0x00F9_F5F1, // RGB(241, 245, 249)
-            shadow_rgb: (4, 8, 16),
-            shadow_alpha: 0.36,
+            pill_bg_top: (47, 47, 49),
+            pill_bg_bot: (41, 41, 43),
+            pill_alpha: 0.94,
+            pill_border: (76, 76, 80),
+            pill_specular: (255, 255, 255),
+            text_primary: (245, 245, 247),
+            text_secondary: (174, 174, 178),
+            text_muted: (142, 142, 147),
+            surface_btn: (58, 58, 62),
+            surface_btn_hover: (72, 72, 76),
+            accent: (146, 199, 249),      // ComposerActionFill #92C7F9
+            accent_hover: (169, 212, 251), // ComposerActionHover #A9D4FB
+            accent_text: (16, 36, 54),    // ComposerActionText #102436
+            accent_soft_bg: (56, 62, 70),
+            stop_bg: (236, 236, 238),     // ComposerStopFill #ECECEE
+            stop_bg_hover: (212, 212, 216), // ComposerStopHover #D4D4D8
+            stop_glyph: (32, 32, 34),     // ComposerStopGlyph #202022
+            edit_bg_bgr: 0x002B_2B2B,     // RGB(43, 43, 43) matches frosted #2C2C2C interior
+            edit_fg_bgr: 0x00F7_F5F5,     // RGB(245, 245, 247)
+            shadow_rgb: (0, 0, 0),
+            shadow_alpha: 0.34,
         }
     }
 
-    /// Porcelain Mist Light palette inspired by official Skydive `ComposerMaterial.xaml` Light theme.
+    /// Pure Frosted Porcelain palette matching official Skydive `ComposerMaterial.xaml` Light theme.
     pub fn light() -> Self {
         Self {
             dark: false,
-            pill_bg_top: (253, 254, 255),
-            pill_bg_bot: (243, 246, 251),
-            pill_alpha: 0.97,
-            pill_border: (206, 216, 230),
+            pill_bg_top: (253, 253, 253),
+            pill_bg_bot: (247, 247, 248),
+            pill_alpha: 0.96,
+            pill_border: (212, 212, 216),
             pill_specular: (255, 255, 255),
-            text_primary: (18, 26, 38),
-            text_secondary: (84, 96, 114),
-            text_muted: (128, 140, 158),
-            surface_btn: (236, 240, 247),
-            surface_btn_hover: (224, 231, 242),
-            accent: (28, 108, 206),
-            accent_hover: (21, 88, 172),
+            text_primary: (27, 27, 27),   // #1B1B1B
+            text_secondary: (102, 102, 106),
+            text_muted: (138, 138, 142),
+            surface_btn: (236, 236, 239),
+            surface_btn_hover: (226, 226, 230),
+            accent: (41, 103, 165),       // ComposerActionFill #2967A5
+            accent_hover: (28, 86, 143),  // ComposerActionHover #1C568F
             accent_text: (255, 255, 255),
-            accent_soft_bg: (224, 239, 255),
-            stop_bg: (30, 34, 42),
-            stop_bg_hover: (52, 58, 70),
+            accent_soft_bg: (232, 240, 249),
+            stop_bg: (59, 59, 61),        // ComposerStopFill #3B3B3D
+            stop_bg_hover: (86, 86, 89),  // ComposerStopHover #565659
             stop_glyph: (255, 255, 255),
-            edit_bg_bgr: 0x00FC_FAFB, // RGB(251, 250, 252)
-            edit_fg_bgr: 0x0026_1A12, // RGB(18, 26, 38)
-            shadow_rgb: (15, 23, 42),
+            edit_bg_bgr: 0x00FA_FAFA,     // RGB(250, 250, 250) matches frosted #FCFCFC interior
+            edit_fg_bgr: 0x001B_1B1B,     // RGB(27, 27, 27)
+            shadow_rgb: (0, 0, 0),
             shadow_alpha: 0.16,
         }
     }
@@ -1275,16 +1277,23 @@ pub fn parse_skydive_color(raw: Option<&str>, fallback: (u8, u8, u8, f32)) -> (u
         }
     }
     match s.to_ascii_lowercase().as_str() {
-        "black" => (18, 22, 28, fallback.3),
-        "white" => (250, 252, 255, fallback.3),
-        "red" | "coral" => (244, 63, 94, fallback.3),
-        "orange" => (249, 115, 22, fallback.3),
-        "yellow" | "amber" => (250, 204, 21, fallback.3),
-        "green" => (16, 185, 129, fallback.3),
-        "cyan" | "teal" => (34, 211, 238, fallback.3),
-        "blue" | "primary" => (56, 189, 248, fallback.3),
-        "purple" | "violet" => (168, 85, 247, fallback.3),
-        "gray" | "grey" | "secondary" => (148, 163, 184, fallback.3),
+        "black" => (28, 28, 30, fallback.3),
+        "white" => (255, 255, 255, fallback.3),
+        "red" | "coral" => (255, 59, 48, fallback.3),
+        "orange" => (255, 149, 0, fallback.3),
+        "yellow" | "amber" => (255, 204, 0, fallback.3),
+        "green" => (52, 199, 89, fallback.3),
+        "cyan" | "teal" => (50, 173, 230, fallback.3),
+        "blue" | "accent" | "link" => (10, 132, 255, fallback.3),
+        "purple" | "violet" => (175, 82, 222, fallback.3),
+        "pink" | "magenta" => (255, 45, 85, fallback.3),
+        "gray" | "grey" | "secondary" | "placeholder" => (152, 152, 157, fallback.3),
+        "primary" => (245, 245, 247, fallback.3),
+        "tertiary" | "separator" => (114, 114, 120, fallback.3),
+        "quaternary" => (88, 88, 94, fallback.3),
+        "primaryfill" => (44, 44, 46, fallback.3.max(0.88)),
+        "secondaryfill" => (58, 58, 60, fallback.3.max(0.82)),
+        "clear" => (0, 0, 0, 0.0),
         _ => fallback,
     }
 }
@@ -1703,11 +1712,37 @@ pub enum ChimeKind {
     Alert,
 }
 
-/// Plays a gentle synthesized soft bell chime in memory (non-blocking, zero external audio assets).
+/// Plays official Skydive start/end audio chimes (`startUpdated.wav` / `endUpdated.wav`)
+/// when installed locally alongside `SkydiveRTC.dll`, falling back to a gentle synthesized chime.
 pub fn play_chime(kind: ChimeKind, enabled: bool) {
     if !enabled {
         return;
     }
+    let native_file = match kind {
+        ChimeKind::Start => Some("startUpdated.wav"),
+        ChimeKind::Stop => Some("endUpdated.wav"),
+        ChimeKind::Alert => None,
+    }
+    .and_then(|name| {
+        crate::net::rtc::discover_skydive_rtc_dir()
+            .ok()
+            .map(|dir| dir.join(name))
+            .filter(|p| p.is_file())
+    });
+
+    if let Some(path) = native_file {
+        std::thread::spawn(move || unsafe {
+            let wpath = win32::wide(&path.to_string_lossy());
+            // SND_FILENAME (0x0002_0000) | SND_ASYNC | SND_NODEFAULT
+            let _ = win32::PlaySoundW(
+                wpath.as_ptr(),
+                ptr::null_mut(),
+                0x0002_0000 | win32::SND_ASYNC | win32::SND_NODEFAULT,
+            );
+        });
+        return;
+    }
+
     let wav = build_chime_wav(kind);
     std::thread::spawn(move || unsafe {
         // Keep buffer alive for playback (~260ms)

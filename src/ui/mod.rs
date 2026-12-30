@@ -13,6 +13,7 @@
 //! - Live hooks connecting `ReviewBroker` to `review_modal::spawn_review_modal`
 
 pub mod canvas;
+pub mod d2d;
 pub mod overlay;
 pub mod popups;
 pub mod render;
@@ -25,13 +26,10 @@ use crate::core::session::{self, SessionConfig, SessionHandle, UiEvent};
 use crate::media::capture;
 use crate::platform::win32;
 use crate::web;
+use d2d::{ColorF, D2dSurface, GradientStop, ParagraphAlign, Point2F, TextAlign};
 use render::{
-    blend_gdi_text, blend_gdi_text_alpha, create_cjk_control_font, create_ui_font, delete_ui_font,
-    dist, draw_blossom_icon, draw_circle_aa,
-    draw_colored_shadow_pill, draw_glass_pill, draw_mic_icon, draw_play_triangle,
-    draw_rounded_rect_aa, draw_segment_aa, draw_shield_icon, draw_sliders_icon, draw_spinner_arc,
-    draw_submission_glow, draw_waveform_bars, draw_wifi_alert_icon, measure_text_width,
-    play_chime, present_layered_argb, sd_rounded_box, ChimeKind, ThemePalette,
+    create_cjk_control_font, create_ui_font, delete_ui_font, dist, play_chime, sd_rounded_box,
+    ChimeKind, ThemePalette,
 };
 use std::process::Command;
 use std::ptr;
@@ -123,49 +121,49 @@ pub fn set_pill_click_through(passthrough: bool) {
     }
 }
 
-// Upgraded atmospheric floating capsule geometry (logical px)
-const LOGICAL_W: f32 = 548.0;
-const LOGICAL_H: f32 = 148.0;
+// Official Skydive XAML-aligned floating composer geometry (logical DIPs):
+// - Composer capsule: 38 DIP tall (`CornerRadius=19`, matching `Skydive.xaml` 36/18 + CJK breathing room)
+// - Toolbar buttons: 24×24 DIP (`CornerRadius=12`, `SubtleButtonStyle`, transparent until hovered)
+// - Close button: 20×20 DIP (`CornerRadius=10`, top-right hover-only `Margin 0,-6,-6,0`)
+// - Bottom TaskPill / NoticePill: exact `PILL_HEIGHT=28`, `PILL_RADIUS=14`, `PILL_FONT=11.5`
+const LOGICAL_W: f32 = 424.0;
+const LOGICAL_H: f32 = 114.0;
 
-const TOP_X: f32 = 24.0;
-const TOP_Y: f32 = 16.0;
-const TOP_W: f32 = 500.0;
-const TOP_H: f32 = 58.0;
-const TOP_R: f32 = 29.0;
+const TOP_X: f32 = 22.0;
+const TOP_Y: f32 = 14.0;
+const TOP_W: f32 = 380.0;
+const TOP_H: f32 = 38.0;
+const TOP_R: f32 = 19.0;
 
-const BLOSSOM_CX: f32 = 54.0;
-const BLOSSOM_CY: f32 = 45.0;
-const BLOSSOM_R: f32 = 14.5;
+const BLOSSOM_CX: f32 = 41.0;
+const BLOSSOM_CY: f32 = 33.0;
+const BLOSSOM_R: f32 = 11.5;
 
-const EDIT_X: f32 = 78.0;
-const EDIT_Y: f32 = 33.0;
-const EDIT_W: f32 = 252.0;
-const EDIT_H: f32 = 25.0;
+const EDIT_X: f32 = 60.0;
+const EDIT_Y: f32 = 23.0;
+const EDIT_W: f32 = 224.0;
+const EDIT_H: f32 = 20.0;
 
-const REASON_X: f32 = 338.0;
-const REASON_Y: f32 = 32.0;
-const REASON_W: f32 = 44.0;
-const REASON_H: f32 = 26.0;
+const REASON_X: f32 = 288.0;
+const REASON_Y: f32 = 21.0;
+const REASON_W: f32 = 34.0;
+const REASON_H: f32 = 24.0;
 
-const MENU_CX: f32 = 403.0;
-const MENU_CY: f32 = 45.0;
-const MENU_R: f32 = 15.0;
+const MIC_CX: f32 = 341.0;
+const MIC_CY: f32 = 33.0;
+const MIC_R: f32 = 12.0;
 
-const MIC_CX: f32 = 441.0;
-const MIC_CY: f32 = 45.0;
-const MIC_R: f32 = 16.0;
+const ACT_CX: f32 = 374.0;
+const ACT_CY: f32 = 33.0;
+const ACT_R: f32 = 12.0;
 
-const ACT_CX: f32 = 487.0;
-const ACT_CY: f32 = 45.0;
-const ACT_R: f32 = 19.0;
+const CLOSE_CX: f32 = 399.0;
+const CLOSE_CY: f32 = 15.0;
+const CLOSE_R: f32 = 10.0;
 
-const CLOSE_CX: f32 = 519.0;
-const CLOSE_CY: f32 = 20.0;
-const CLOSE_R: f32 = 11.0;
-
-const BOT_Y: f32 = 84.0;
-const BOT_H: f32 = 40.0;
-const BOT_R: f32 = 20.0;
+const BOT_Y: f32 = 60.0;
+const BOT_H: f32 = 28.0;
+const BOT_R: f32 = 14.0;
 
 const TIMER_ID: usize = 1;
 const SMOKE_TIMER_ID: usize = 2;
@@ -250,9 +248,9 @@ enum UiPhase {
 enum Hit {
     None,
     Drag,
+    InputArea,
     Blossom,
     Reasoning,
-    Menu,
     Mic,
     Action,
     Close,
@@ -317,7 +315,9 @@ struct AppState {
     notice_action_rect: RectF,
     notice_dismiss_rect: RectF,
     dirty: bool,
-    canvas: Vec<u32>,
+    edit_visible: bool,
+    d2d: Option<D2dSurface>,
+    started_at: std::time::Instant,
 }
 
 impl AppState {
@@ -421,18 +421,13 @@ impl AppState {
                     ));
                 }
                 if !ai_message.is_empty() {
-                    return Some((NoticeStyle::LiveTask, ai_message.clone(), Some("笔记"), false));
+                    return Some((NoticeStyle::LiveTask, ai_message.clone(), None, false));
                 }
                 if !working_title.is_empty() {
-                    let txt = if *rtt_ms > 0.5 {
-                        format!("{} · {:.0}ms", working_title, rtt_ms)
-                    } else {
-                        working_title.clone()
-                    };
-                    return Some((NoticeStyle::LiveTask, txt, Some("笔记"), false));
+                    return Some((NoticeStyle::LiveTask, working_title.clone(), None, false));
                 }
                 let mut s = if *rtt_ms > 0.5 {
-                    format!("Live · {:.0}ms", rtt_ms)
+                    format!("Listening · {:.0}ms", rtt_ms)
                 } else {
                     status.clone()
                 };
@@ -440,7 +435,7 @@ impl AppState {
                     s.push_str(" · ");
                     s.push_str(action);
                 }
-                Some((NoticeStyle::LiveTask, s, Some("笔记"), false))
+                Some((NoticeStyle::LiveTask, s, None, false))
             }
             UiPhase::Finished(msg) => Some((NoticeStyle::Neutral, msg.clone(), Some("反馈"), true)),
             UiPhase::Error(msg) => Some((NoticeStyle::Error, shorten_error(msg), Some("Retry"), false)),
@@ -448,22 +443,19 @@ impl AppState {
     }
 
     fn hit_test(&self, lx: f32, ly: f32) -> Hit {
-        if dist(lx, ly, CLOSE_CX, CLOSE_CY) <= CLOSE_R + 2.0 {
+        if self.hover != Hit::None && dist(lx, ly, CLOSE_CX, CLOSE_CY) <= CLOSE_R + 2.5 {
             return Hit::Close;
         }
-        if dist(lx, ly, ACT_CX, ACT_CY) <= ACT_R + 1.0 {
+        if dist(lx, ly, ACT_CX, ACT_CY) <= ACT_R + 1.5 {
             return Hit::Action;
         }
-        if dist(lx, ly, MIC_CX, MIC_CY) <= MIC_R + 1.0 {
+        if dist(lx, ly, MIC_CX, MIC_CY) <= MIC_R + 1.5 {
             return Hit::Mic;
-        }
-        if dist(lx, ly, MENU_CX, MENU_CY) <= MENU_R + 1.0 {
-            return Hit::Menu;
         }
         if lx >= REASON_X && lx <= REASON_X + REASON_W && ly >= REASON_Y && ly <= REASON_Y + REASON_H {
             return Hit::Reasoning;
         }
-        if dist(lx, ly, BLOSSOM_CX, BLOSSOM_CY) <= BLOSSOM_R + 3.0 {
+        if dist(lx, ly, BLOSSOM_CX, BLOSSOM_CY) <= BLOSSOM_R + 2.5 {
             return Hit::Blossom;
         }
         if self.notice_dismiss_rect.w > 0.0 && self.notice_dismiss_rect.contains(lx, ly) {
@@ -474,6 +466,13 @@ impl AppState {
         }
         if self.status_rect.w > 0.0 && self.status_rect.contains(lx, ly) {
             return Hit::StatusBar;
+        }
+        if lx >= EDIT_X
+            && lx <= EDIT_X + EDIT_W
+            && ly >= TOP_Y + 4.0
+            && ly <= TOP_Y + TOP_H - 4.0
+        {
+            return Hit::InputArea;
         }
         if sd_rounded_box(
             lx - (TOP_X + TOP_W * 0.5),
@@ -486,6 +485,27 @@ impl AppState {
             return Hit::Drag;
         }
         Hit::None
+    }
+
+    fn show_esc_stop_hint(&self) -> bool {
+        self.is_active() && !self.edit_focused && self.read_edit_text().is_empty()
+    }
+
+    fn sync_edit_visibility(&mut self) {
+        let should_show = !self.show_esc_stop_hint() && self.opts.ui_screenshot.is_none();
+        if should_show != self.edit_visible {
+            self.edit_visible = should_show;
+            unsafe {
+                win32::ShowWindow(
+                    self.edit_hwnd,
+                    if should_show {
+                        win32::SW_SHOWNOACTIVATE
+                    } else {
+                        win32::SW_HIDE
+                    },
+                );
+            }
+        }
     }
 
     fn read_edit_text(&self) -> String {
@@ -990,6 +1010,11 @@ impl AppState {
     }
 
     fn sync_edit_position(&self) {
+        let flags = if self.edit_visible {
+            win32::SWP_NOACTIVATE | win32::SWP_SHOWWINDOW
+        } else {
+            win32::SWP_NOACTIVATE | win32::SWP_HIDEWINDOW
+        };
         unsafe {
             win32::SetWindowPos(
                 self.edit_hwnd,
@@ -998,47 +1023,71 @@ impl AppState {
                 self.win_y + self.px(EDIT_Y),
                 self.px(EDIT_W),
                 self.px(EDIT_H),
-                win32::SWP_NOACTIVATE | win32::SWP_SHOWWINDOW,
+                flags,
             );
         }
     }
 
     fn render(&mut self) {
-        let w = self.win_w as usize;
-        let h = self.win_h as usize;
-        if self.canvas.len() != w * h {
-            self.canvas.resize(w * h, 0);
-        } else {
-            self.canvas.fill(0);
-        }
-
+        self.sync_edit_visibility();
         let s = self.scale;
         let pal = self.palette;
         let mic_on = self.mic_enabled.load(Ordering::Relaxed);
         let mic_lvl = f32::from_bits(self.mic_level.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let active = self.is_active();
-
-        // ------------------------------------------------------------------
-        // 1. Bottom Dynamic Pill (`NoticePill` / `TaskPill` parity!)
-        // ------------------------------------------------------------------
+        let hovered_any = self.hover != Hit::None;
+        let show_esc_hint = self.show_esc_stop_hint();
+        let show_idle_hint_in_d2d = !self.edit_visible && !show_esc_hint;
+        let edit_text_snapshot = if show_idle_hint_in_d2d {
+            self.read_edit_text()
+        } else {
+            String::new()
+        };
+        let reason_lbl = self.reasoning_short_label();
+        let elapsed_s = self.started_at.elapsed().as_secs_f32();
         let notice_opt = self.notice_display();
+
+        let Some(ref mut d2d) = self.d2d else {
+            return;
+        };
+        if d2d.resize(self.win_w, self.win_h).is_err() || d2d.begin_draw().is_err() {
+            return;
+        }
+
         let mut status_rect = RectF::default();
         let mut action_rect = RectF::default();
         let mut dismiss_rect = RectF::default();
 
+        // ------------------------------------------------------------------
+        // 1. Bottom Dynamic Pill (`TaskPill.xaml` / `NoticePill.xaml` — exact 28 DIP)
+        // ------------------------------------------------------------------
         if let Some((ref style, ref text, act_label, can_dismiss)) = notice_opt {
-            let act_w = if act_label.is_some() { 58.0 } else { 0.0 };
-            let dis_w = if can_dismiss { 24.0 } else { 0.0 };
-            let esc_w = if *style == NoticeStyle::LiveTask { 54.0 } else { 0.0 };
-            let icon_w = if *style == NoticeStyle::SafetyBlocked { 94.0 } else { 36.0 };
-            let right_pad = 12.0;
-            let max_pill_w = TOP_W;
-            let reserved = icon_w + esc_w + act_w + dis_w + right_pad + 14.0;
-            let max_text_w = (max_pill_w - reserved).max(80.0);
+            let font_sz = 11.5 * s;
+            let is_blocked = *style == NoticeStyle::SafetyBlocked;
+            let left_pad = 10.0;
+            let icon_w = 18.0;
+            let blocked_tag_w = if is_blocked {
+                let bm = d2d.measure_text("blocked", font_sz, 600, 80.0 * s, BOT_H * s, false);
+                bm.width / s + 6.0
+            } else {
+                0.0
+            };
+            let act_w = if let Some(lbl) = act_label {
+                let m = d2d.measure_text(lbl, 11.0 * s, 600, 90.0 * s, 20.0 * s, false);
+                (m.width / s + 20.0).clamp(42.0, 72.0)
+            } else {
+                0.0
+            };
+            let dis_w = if can_dismiss { 20.0 } else { 0.0 };
+            let right_pad = if act_label.is_some() || can_dismiss { 6.0 } else { 12.0 };
+            let gap_after_text = if act_label.is_some() || can_dismiss { 8.0 } else { 0.0 };
 
-            let measured_w_px = measure_text_width(self.text_font, text);
-            let text_w = (measured_w_px as f32 / s).min(max_text_w).max(74.0);
-            let pill_w = (reserved + text_w).min(max_pill_w);
+            let max_pill_w = TOP_W;
+            let reserved = left_pad + icon_w + blocked_tag_w + gap_after_text + act_w + dis_w + right_pad + 4.0;
+            let max_text_w = (max_pill_w - reserved).max(60.0);
+            let tm = d2d.measure_text(text, font_sz, 500, max_text_w * s, BOT_H * s, false);
+            let text_w = (tm.width / s + 2.0).min(max_text_w).max(48.0);
+            let pill_w = (reserved + text_w).clamp(112.0, max_pill_w);
             let pill_x = TOP_X + (TOP_W - pill_w) * 0.5;
 
             status_rect = RectF {
@@ -1048,161 +1097,224 @@ impl AppState {
                 h: BOT_H,
             };
 
-            let (bg_top, bg_bot, border_col, fg_col) = match style {
+            let (bg_top, bg_bot, bg_alpha, border_col, fg_rgb) = match style {
                 NoticeStyle::SafetyBlocked => (
-                    (46, 36, 40),
-                    (32, 26, 30),
-                    (239, 98, 108),
-                    (244, 244, 246),
-                ),
-                NoticeStyle::SafetyChecking => (
-                    (26, 34, 48),
-                    (20, 26, 38),
-                    (78, 178, 250),
-                    (236, 242, 250),
+                    (55, 57, 59),   // NoticePill.xaml SafetyFill #37393B
+                    (50, 52, 54),
+                    0.96,
+                    ColorF::rgba(255, 255, 255, 0.12),
+                    (235, 235, 235), // SafetyTitle #EBEBEB
                 ),
                 NoticeStyle::StallWarning => {
                     if pal.dark {
-                        ((46, 36, 20), (32, 25, 14), (224, 152, 38), (254, 240, 202))
+                        (
+                            (54, 46, 36),
+                            (46, 40, 31),
+                            0.95,
+                            ColorF::rgba(251, 191, 36, 0.30),
+                            (254, 240, 202),
+                        )
                     } else {
-                        ((255, 251, 235), (254, 243, 199), (245, 158, 11), (120, 53, 15))
+                        (
+                            (255, 251, 238),
+                            (254, 246, 220),
+                            0.97,
+                            ColorF::rgba(217, 119, 6, 0.25),
+                            (120, 53, 15),
+                        )
                     }
                 }
                 NoticeStyle::Error => {
                     if pal.dark {
-                        ((44, 28, 34), (32, 21, 26), (190, 68, 78), (252, 224, 226))
+                        (
+                            (56, 42, 44),
+                            (48, 36, 38),
+                            0.95,
+                            ColorF::rgba(255, 132, 135, 0.28),
+                            (250, 230, 230),
+                        )
                     } else {
-                        ((255, 247, 247), (254, 238, 238), (242, 162, 168), (127, 29, 29))
+                        (
+                            (255, 247, 247),
+                            (254, 239, 239),
+                            0.97,
+                            ColorF::rgba(220, 38, 38, 0.22),
+                            (127, 29, 29),
+                        )
                     }
                 }
-                _ => (pal.pill_bg_top, pal.pill_bg_bot, pal.pill_border, pal.text_primary),
+                _ => (
+                    pal.pill_bg_top,
+                    pal.pill_bg_bot,
+                    pal.pill_alpha,
+                    if pal.dark {
+                        ColorF::rgba(255, 255, 255, 0.10)
+                    } else {
+                        ColorF::rgba(0, 0, 0, 0.09)
+                    },
+                    pal.text_primary,
+                ),
             };
 
-            draw_colored_shadow_pill(
-                &mut self.canvas,
-                w,
-                h,
+            d2d.draw_soft_shadow_rounded_rect(
                 pill_x * s,
                 BOT_Y * s,
                 pill_w * s,
                 BOT_H * s,
                 BOT_R * s,
-                3.5 * s,
-                9.0 * s,
+                3.0 * s,
+                8.0 * s,
                 pal.shadow_rgb,
-                pal.shadow_alpha * 0.85,
+                pal.shadow_alpha * 0.72,
             );
-            draw_glass_pill(
-                &mut self.canvas,
-                w,
-                h,
+            d2d.fill_rounded_rect_linear_gradient(
                 pill_x * s,
                 BOT_Y * s,
                 pill_w * s,
                 BOT_H * s,
                 BOT_R * s,
-                bg_top,
-                bg_bot,
-                0.96,
+                Point2F { x: 0.0, y: BOT_Y * s },
+                Point2F { x: 0.0, y: (BOT_Y + BOT_H) * s },
+                &[
+                    GradientStop {
+                        position: 0.0,
+                        color: ColorF::rgba(bg_top.0, bg_top.1, bg_top.2, bg_alpha),
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: ColorF::rgba(bg_bot.0, bg_bot.1, bg_bot.2, bg_alpha),
+                    },
+                ],
+            );
+            if self.hover == Hit::StatusBar && *style == NoticeStyle::LiveTask {
+                d2d.fill_rounded_rect(
+                    pill_x * s,
+                    BOT_Y * s,
+                    pill_w * s,
+                    BOT_H * s,
+                    BOT_R * s,
+                    if pal.dark {
+                        ColorF::rgba(255, 255, 255, 0.04)
+                    } else {
+                        ColorF::rgba(0, 0, 0, 0.03)
+                    },
+                );
+            }
+            d2d.draw_rounded_rect(
+                (pill_x + 0.5) * s,
+                (BOT_Y + 0.5) * s,
+                (pill_w - 1.0) * s,
+                (BOT_H - 1.0) * s,
+                (BOT_R - 0.5) * s,
                 border_col,
-                1.05 * s,
-                Some(pal.pill_specular),
+                1.0 * s,
             );
 
-            // Left icon / verdict badge
-            let icx = (pill_x + 20.0) * s;
+            // Left icon (12 DIP subtle TaskActivity spinner or clean glyph)
+            let icx = (pill_x + left_pad + 6.0) * s;
             let icy = (BOT_Y + BOT_H * 0.5) * s;
             match style {
-                NoticeStyle::Error => draw_wifi_alert_icon(&mut self.canvas, w, h, icx, icy, 0.95 * s),
-                NoticeStyle::Connecting => {
-                    let angle = (self.anim_tick as f32) * 0.34;
-                    draw_spinner_arc(&mut self.canvas, w, h, icx, icy, 6.2 * s, 1.9 * s, angle);
+                NoticeStyle::Connecting | NoticeStyle::LiveTask => {
+                    let track = if pal.dark {
+                        ColorF::rgba(255, 255, 255, 0.16)
+                    } else {
+                        ColorF::rgba(0, 0, 0, 0.12)
+                    };
+                    let arc_col = if pal.dark {
+                        ColorF::rgba(255, 255, 255, 0.72)
+                    } else {
+                        ColorF::rgba(27, 27, 27, 0.68)
+                    };
+                    let spin_speed = if *style == NoticeStyle::Connecting { 5.8 } else { 3.2 };
+                    d2d.draw_circle(icx, icy, 4.8 * s, track, 1.25 * s);
+                    d2d.draw_arc(
+                        icx,
+                        icy,
+                        4.8 * s,
+                        elapsed_s * spin_speed,
+                        std::f32::consts::PI * 1.15,
+                        arc_col,
+                        1.25 * s,
+                    );
                 }
                 NoticeStyle::SafetyChecking => {
-                    draw_shield_icon(&mut self.canvas, w, h, icx, icy, 0.9 * s, (78, 178, 250), false);
+                    let arc_col = ColorF::rgba(pal.accent.0, pal.accent.1, pal.accent.2, 0.90);
+                    d2d.draw_circle(icx, icy, 4.8 * s, ColorF::rgba(pal.accent.0, pal.accent.1, pal.accent.2, 0.22), 1.25 * s);
+                    d2d.draw_arc(icx, icy, 4.8 * s, elapsed_s * 5.2, std::f32::consts::PI * 1.2, arc_col, 1.3 * s);
                 }
                 NoticeStyle::SafetyBlocked => {
-                    draw_shield_icon(&mut self.canvas, w, h, icx, icy, 0.9 * s, (255, 132, 135), true);
-                    // Official NoticePill red bold "blocked" / "已拦截" tag!
-                    let tag_x = pill_x + 34.0;
-                    let tag_y = BOT_Y + 9.0;
-                    let tag_w = 54.0;
-                    draw_glass_pill(
-                        &mut self.canvas,
-                        w,
-                        h,
-                        tag_x * s,
-                        tag_y * s,
-                        tag_w * s,
-                        22.0 * s,
-                        11.0 * s,
-                        (244, 63, 94),
-                        (225, 29, 72),
-                        0.28,
-                        (255, 132, 135),
-                        0.75 * s,
-                        None,
-                    );
-                    blend_gdi_text(
-                        &mut self.canvas,
-                        w,
-                        h,
-                        self.badge_font,
-                        "已拦截",
-                        win32::RECT {
-                            left: (tag_x * s).round() as i32,
-                            top: (tag_y * s).round() as i32,
-                            right: ((tag_x + tag_w) * s).round() as i32,
-                            bottom: ((tag_y + 22.0) * s).round() as i32,
-                        },
-                        win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX,
-                        (255, 158, 162),
-                    );
-                }
-                NoticeStyle::LiveTask => {
-                    let pulse = 0.5 + 0.5 * ((self.anim_tick as f32) * 0.22).sin();
-                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, (5.8 + pulse * 1.8) * s, 52, 211, 153, 0.26);
-                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.0 * s, 52, 211, 153, 1.0);
+                    d2d.draw_circle(icx, icy, 5.0 * s, ColorF::rgba(255, 132, 135, 0.92), 1.35 * s);
+                    d2d.draw_line(icx, icy - 2.2 * s, icx, icy + 0.6 * s, ColorF::rgba(255, 132, 135, 0.96), 1.35 * s);
+                    d2d.fill_circle(icx, icy + 2.4 * s, 0.85 * s, ColorF::rgba(255, 132, 135, 0.96));
                 }
                 NoticeStyle::StallWarning => {
-                    let pulse = 0.5 + 0.5 * ((self.anim_tick as f32) * 0.28).sin();
-                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, (6.0 + pulse * 2.0) * s, 245, 158, 11, 0.30);
-                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.2 * s, 251, 191, 36, 1.0);
+                    d2d.draw_circle(icx, icy, 5.0 * s, ColorF::rgba(251, 191, 36, 0.92), 1.35 * s);
+                    d2d.draw_line(icx, icy - 2.2 * s, icx, icy + 0.6 * s, ColorF::rgba(251, 191, 36, 0.95), 1.35 * s);
+                    d2d.fill_circle(icx, icy + 2.4 * s, 0.85 * s, ColorF::rgba(251, 191, 36, 0.95));
+                }
+                NoticeStyle::Error => {
+                    d2d.draw_circle(icx, icy, 5.0 * s, ColorF::rgba(255, 132, 135, 0.92), 1.35 * s);
+                    d2d.draw_line(icx - 2.0 * s, icy - 2.0 * s, icx + 2.0 * s, icy + 2.0 * s, ColorF::rgba(255, 132, 135, 0.95), 1.3 * s);
+                    d2d.draw_line(icx + 2.0 * s, icy - 2.0 * s, icx - 2.0 * s, icy + 2.0 * s, ColorF::rgba(255, 132, 135, 0.95), 1.3 * s);
                 }
                 NoticeStyle::Neutral => {
-                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.0 * s, 148, 163, 184, 0.95);
+                    d2d.fill_circle(icx, icy, 3.0 * s, ColorF::rgba(pal.text_muted.0, pal.text_muted.1, pal.text_muted.2, 0.85));
                 }
             }
 
-            // Text with subtle shimmer wave on LiveTask (`TaskWorkingTitle.xaml` homage)
-            let tx0 = pill_x + icon_w + 2.0;
-            let text_alpha = if *style == NoticeStyle::LiveTask {
-                0.84 + 0.16 * ((self.anim_tick as f32) * 0.14).sin()
+            let mut tx = pill_x + left_pad + icon_w;
+            if is_blocked {
+                d2d.draw_text(
+                    "blocked",
+                    tx * s,
+                    BOT_Y * s,
+                    blocked_tag_w * s,
+                    BOT_H * s,
+                    font_sz,
+                    600,
+                    ColorF::rgba(255, 132, 135, 1.0), // NoticePill SafetyBlocked #FF8487
+                    TextAlign::Leading,
+                    ParagraphAlign::Center,
+                    false,
+                    false,
+                );
+                tx += blocked_tag_w;
+            }
+
+            if *style == NoticeStyle::LiveTask {
+                // Authentic 3.6s horizontal sweeping shimmer from `TaskWorkingTitle.xaml`
+                d2d.draw_shimmer_text(
+                    text,
+                    tx * s,
+                    BOT_Y * s,
+                    (text_w + 2.0) * s,
+                    BOT_H * s,
+                    font_sz,
+                    500,
+                    fg_rgb,
+                    elapsed_s,
+                );
             } else {
-                1.0
-            };
-            blend_gdi_text_alpha(
-                &mut self.canvas,
-                w,
-                h,
-                self.text_font,
-                text,
-                win32::RECT {
-                    left: (tx0 * s).round() as i32,
-                    top: (BOT_Y * s).round() as i32,
-                    right: ((tx0 + text_w + 2.0) * s).round() as i32,
-                    bottom: ((BOT_Y + BOT_H) * s).round() as i32,
-                },
-                win32::DT_LEFT | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_END_ELLIPSIS | win32::DT_NOPREFIX,
-                fg_col,
-                text_alpha,
-            );
+                d2d.draw_text(
+                    text,
+                    tx * s,
+                    BOT_Y * s,
+                    (text_w + 2.0) * s,
+                    BOT_H * s,
+                    font_sz,
+                    500,
+                    ColorF::rgba(fg_rgb.0, fg_rgb.1, fg_rgb.2, 0.94),
+                    TextAlign::Leading,
+                    ParagraphAlign::Center,
+                    false,
+                    true,
+                );
+            }
 
-            // Right-aligned chips inside NoticePill / TaskPill
+            // Right-aligned compact official controls (`NoticePill.xaml`: Height=20, CornerRadius=10)
             let mut cur_right = pill_x + pill_w - right_pad;
-
             if can_dismiss {
-                let dsz = 20.0;
+                let dsz = 18.0;
                 cur_right -= dsz;
                 dismiss_rect = RectF {
                     x: cur_right,
@@ -1213,105 +1325,60 @@ impl AppState {
                 let dcx = (dismiss_rect.x + dsz * 0.5) * s;
                 let dcy = (dismiss_rect.y + dsz * 0.5) * s;
                 if self.hover == Hit::NoticeDismiss {
-                    draw_circle_aa(&mut self.canvas, w, h, dcx, dcy, 9.5 * s, 148, 163, 184, 0.25);
+                    d2d.fill_circle(
+                        dcx,
+                        dcy,
+                        8.5 * s,
+                        if pal.dark {
+                            ColorF::rgba(255, 255, 255, 0.10)
+                        } else {
+                            ColorF::rgba(0, 0, 0, 0.08)
+                        },
+                    );
                 }
-                let xr = 3.2 * s;
-                draw_segment_aa(&mut self.canvas, w, h, dcx - xr, dcy - xr, dcx + xr, dcy + xr, 1.3 * s, pal.text_secondary);
-                draw_segment_aa(&mut self.canvas, w, h, dcx + xr, dcy - xr, dcx - xr, dcy + xr, 1.3 * s, pal.text_secondary);
-                cur_right -= 6.0;
+                let xr = 2.8 * s;
+                let xcol = ColorF::rgba(pal.text_secondary.0, pal.text_secondary.1, pal.text_secondary.2, 0.85);
+                d2d.draw_line(dcx - xr, dcy - xr, dcx + xr, dcy + xr, xcol, 1.25 * s);
+                d2d.draw_line(dcx + xr, dcy - xr, dcx - xr, dcy + xr, xcol, 1.25 * s);
+                cur_right -= 4.0;
             }
-
             if let Some(albl) = act_label {
-                let bh = 24.0;
-                let bw = 54.0;
+                let bh = 20.0;
+                let bw = act_w;
                 cur_right -= bw;
                 let by = BOT_Y + (BOT_H - bh) * 0.5;
-                action_rect = RectF { x: cur_right, y: by, w: bw, h: bh };
-                let is_primary = matches!(
-                    style,
-                    NoticeStyle::Error | NoticeStyle::SafetyBlocked | NoticeStyle::StallWarning
-                );
-                let (bg, fg) = if is_primary {
-                    (
-                        if self.hover == Hit::NoticeAction { pal.accent_hover } else { pal.accent },
-                        pal.accent_text,
-                    )
-                } else {
-                    (
-                        if self.hover == Hit::NoticeAction { pal.surface_btn_hover } else { pal.surface_btn },
-                        pal.text_primary,
-                    )
+                action_rect = RectF {
+                    x: cur_right,
+                    y: by,
+                    w: bw,
+                    h: bh,
                 };
-                draw_glass_pill(
-                    &mut self.canvas,
-                    w,
-                    h,
+                let bg = if self.hover == Hit::NoticeAction {
+                    pal.accent_hover
+                } else {
+                    pal.accent
+                };
+                d2d.fill_rounded_rect(
                     cur_right * s,
                     by * s,
                     bw * s,
                     bh * s,
-                    12.0 * s,
-                    bg,
-                    bg,
-                    1.0,
-                    pal.pill_border,
-                    if is_primary { 0.0 } else { 0.7 * s },
-                    None,
+                    10.0 * s,
+                    ColorF::rgba(bg.0, bg.1, bg.2, 1.0),
                 );
-                blend_gdi_text(
-                    &mut self.canvas,
-                    w,
-                    h,
-                    self.btn_font,
+                d2d.draw_text(
                     albl,
-                    win32::RECT {
-                        left: (cur_right * s).round() as i32,
-                        top: (by * s).round() as i32,
-                        right: ((cur_right + bw) * s).round() as i32,
-                        bottom: ((by + bh) * s).round() as i32,
-                    },
-                    win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX,
-                    fg,
-                );
-                cur_right -= 6.0;
-            }
-
-            // Official Skydive `Esc` keycap hint in LiveTask pill
-            if *style == NoticeStyle::LiveTask {
-                let kw = 46.0;
-                let kh = 20.0;
-                cur_right -= kw;
-                let ky = BOT_Y + (BOT_H - kh) * 0.5;
-                draw_glass_pill(
-                    &mut self.canvas,
-                    w,
-                    h,
                     cur_right * s,
-                    ky * s,
-                    kw * s,
-                    kh * s,
-                    6.0 * s,
-                    pal.surface_btn,
-                    pal.surface_btn,
-                    0.9,
-                    pal.pill_border,
-                    0.7 * s,
-                    None,
-                );
-                blend_gdi_text(
-                    &mut self.canvas,
-                    w,
-                    h,
-                    self.badge_font,
-                    "Esc 停",
-                    win32::RECT {
-                        left: (cur_right * s).round() as i32,
-                        top: (ky * s).round() as i32,
-                        right: ((cur_right + kw) * s).round() as i32,
-                        bottom: ((ky + kh) * s).round() as i32,
-                    },
-                    win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX,
-                    pal.text_muted,
+                    by * s,
+                    bw * s,
+                    bh * s,
+                    11.0 * s,
+                    600,
+                    ColorF::rgba(pal.accent_text.0, pal.accent_text.1, pal.accent_text.2, 1.0),
+                    TextAlign::Center,
+                    ParagraphAlign::Center,
+                    false,
+                    false,
                 );
             }
         }
@@ -1320,177 +1387,321 @@ impl AppState {
         self.notice_dismiss_rect = dismiss_rect;
 
         // ------------------------------------------------------------------
-        // 2. Top Floating Composer Capsule (Frosted Glass + Specular Rim + Glow)
+        // 2. Top Composer Capsule (`Skydive.xaml` + `ComposerMaterial.xaml`)
         // ------------------------------------------------------------------
-        draw_colored_shadow_pill(
-            &mut self.canvas,
-            w,
-            h,
+        d2d.draw_soft_shadow_rounded_rect(
             TOP_X * s,
             TOP_Y * s,
             TOP_W * s,
             TOP_H * s,
             TOP_R * s,
-            5.0 * s,
-            13.0 * s,
+            4.0 * s,
+            10.5 * s,
             pal.shadow_rgb,
             pal.shadow_alpha,
         );
-
-        let rim_border = if active || self.edit_focused {
-            pal.accent
-        } else {
-            pal.pill_border
-        };
-        draw_glass_pill(
-            &mut self.canvas,
-            w,
-            h,
+        d2d.fill_rounded_rect_linear_gradient(
             TOP_X * s,
             TOP_Y * s,
             TOP_W * s,
             TOP_H * s,
             TOP_R * s,
-            pal.pill_bg_top,
-            pal.pill_bg_bot,
-            pal.pill_alpha,
-            rim_border,
-            if active || self.edit_focused { 1.35 * s } else { 1.1 * s },
-            Some(pal.pill_specular),
+            Point2F { x: 0.0, y: TOP_Y * s },
+            Point2F { x: 0.0, y: (TOP_Y + TOP_H) * s },
+            &[
+                GradientStop {
+                    position: 0.0,
+                    color: ColorF::rgba(pal.pill_bg_top.0, pal.pill_bg_top.1, pal.pill_bg_top.2, pal.pill_alpha),
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: ColorF::rgba(pal.pill_bg_bot.0, pal.pill_bg_bot.1, pal.pill_bg_bot.2, pal.pill_alpha),
+                },
+            ],
+        );
+        // Subtle Fluent hover film (`ComposerHover`: #06FFFFFF / #06000000)
+        if hovered_any {
+            d2d.fill_rounded_rect(
+                (TOP_X + 1.0) * s,
+                (TOP_Y + 1.0) * s,
+                (TOP_W - 2.0) * s,
+                (TOP_H - 2.0) * s,
+                (TOP_R - 1.0) * s,
+                if pal.dark {
+                    ColorF::rgba(255, 255, 255, 0.028)
+                } else {
+                    ColorF::rgba(0, 0, 0, 0.024)
+                },
+            );
+        }
+        // Subtle neutral 1px hairline border (`FlyoutBorderThemeBrush`) — NO permanent neon blue ring!
+        let hairline = if pal.dark {
+            ColorF::rgba(255, 255, 255, 0.11)
+        } else {
+            ColorF::rgba(0, 0, 0, 0.09)
+        };
+        d2d.draw_rounded_rect(
+            (TOP_X + 0.5) * s,
+            (TOP_Y + 0.5) * s,
+            (TOP_W - 1.0) * s,
+            (TOP_H - 1.0) * s,
+            (TOP_R - 0.5) * s,
+            hairline,
+            1.0 * s,
+        );
+        // Subtle top inner specular highlight (1px thin Fluent glass edge)
+        d2d.fill_rounded_rect_linear_gradient(
+            (TOP_X + TOP_R) * s,
+            (TOP_Y + 1.0) * s,
+            (TOP_W - TOP_R * 2.0) * s,
+            1.0 * s,
+            0.5 * s,
+            Point2F { x: (TOP_X + TOP_R) * s, y: 0.0 },
+            Point2F { x: (TOP_X + TOP_W - TOP_R) * s, y: 0.0 },
+            &[
+                GradientStop { position: 0.0, color: ColorF::rgba(255, 255, 255, 0.0) },
+                GradientStop {
+                    position: 0.5,
+                    color: ColorF::rgba(255, 255, 255, if pal.dark { 0.12 } else { 0.72 }),
+                },
+                GradientStop { position: 1.0, color: ColorF::rgba(255, 255, 255, 0.0) },
+            ],
         );
 
-        // Bottom SubmissionGlow shimmer bar when Connecting or Live (`Skydive.xaml` `SubmissionGlow`)
-        if active {
-            let phase = self.anim_tick as f32 * 0.16;
-            draw_submission_glow(
-                &mut self.canvas,
-                w,
-                h,
-                (TOP_X + TOP_W * 0.5) * s,
-                (TOP_Y + TOP_H - 1.5) * s,
-                110.0 * s,
-                2.4 * s,
-                (125, 211, 252),
-                phase,
-                0.78,
+        // `FocusHalo` (`Skydive.xaml`: visible ONLY while typing/focused)
+        if self.edit_focused {
+            d2d.draw_rounded_rect(
+                (TOP_X + 0.75) * s,
+                (TOP_Y + 0.75) * s,
+                (TOP_W - 1.5) * s,
+                (TOP_H - 1.5) * s,
+                (TOP_R - 0.75) * s,
+                ColorF::rgba(pal.accent.0, pal.accent.1, pal.accent.2, 0.72),
+                1.5 * s,
             );
         }
 
-        // 2.1 Signature 6-petal Skydive Blossom Orb on left
+        // Official `SubmissionGlow` (`Skydive.xaml`: Width=120, Height=2, Margin 0,0,0,1, #00FFFFFF -> #94FFFFFF -> #00FFFFFF)
+        if active {
+            let pulse = 0.68 + 0.32 * (elapsed_s * 3.0).sin();
+            let glow_w = 120.0 * s;
+            let glow_x = (TOP_X + TOP_W * 0.5) * s - glow_w * 0.5;
+            let glow_y = (TOP_Y + TOP_H - 2.2) * s;
+            let glow_rgb = if pal.dark { (255, 255, 255) } else { pal.accent };
+            let glow_a = (if pal.dark { 0.58 } else { 0.38 }) * pulse;
+            d2d.fill_rounded_rect_linear_gradient(
+                glow_x,
+                glow_y,
+                glow_w,
+                1.8 * s,
+                0.9 * s,
+                Point2F { x: glow_x, y: glow_y },
+                Point2F { x: glow_x + glow_w, y: glow_y },
+                &[
+                    GradientStop { position: 0.0, color: ColorF::rgba(glow_rgb.0, glow_rgb.1, glow_rgb.2, 0.0) },
+                    GradientStop { position: 0.5, color: ColorF::rgba(glow_rgb.0, glow_rgb.1, glow_rgb.2, glow_a) },
+                    GradientStop { position: 1.0, color: ColorF::rgba(glow_rgb.0, glow_rgb.1, glow_rgb.2, 0.0) },
+                ],
+            );
+        }
+
+        // 2.1 Official 6-petal Skydive Blossom + Cursor emblem
         let blossom_angle = if active {
-            self.anim_tick as f32 * 0.045
+            elapsed_s * 0.85
         } else {
-            self.anim_tick as f32 * 0.008
+            elapsed_s * 0.14
         };
         let blossom_energy = if active {
-            (0.75 + mic_lvl * 0.25).min(1.0)
+            (0.76 + mic_lvl * 0.24).min(1.0)
         } else if self.hover == Hit::Blossom {
-            0.55
+            0.48
         } else {
-            0.22
+            0.12
         };
-        draw_blossom_icon(
-            &mut self.canvas,
-            w,
-            h,
+        d2d.draw_official_blossom(
             BLOSSOM_CX * s,
             BLOSSOM_CY * s,
-            BLOSSOM_R * s,
+            22.0 * s,
             blossom_angle,
             blossom_energy,
+            pal.dark,
         );
 
-        // 2.2 Inline Reasoning Effort Chip (`Low` / `Med` / `High` / `XHi`)
-        let r_bg = if self.hover == Hit::Reasoning {
-            pal.surface_btn_hover
+        // 2.2 Center hint (`[Esc] to stop` when Live & unfocused, or `"Control computer"` in preview)
+        if show_esc_hint {
+            // Exact `Skydive.xaml` `StopHint`: CornerRadius=3 keycap (10px SemiBold) + "to stop" (13px SemiBold)
+            let cap_x = EDIT_X * s;
+            let cap_w = 24.0 * s;
+            let cap_h = 16.0 * s;
+            let cap_y = (TOP_Y + (TOP_H - 16.0) * 0.5) * s;
+            let cap_bg = if pal.dark {
+                ColorF::rgba(255, 255, 255, 0.14)
+            } else {
+                ColorF::rgba(0, 0, 0, 0.10)
+            };
+            d2d.fill_rounded_rect(cap_x, cap_y, cap_w, cap_h, 3.5 * s, cap_bg);
+            d2d.draw_text(
+                "Esc",
+                cap_x,
+                cap_y - 0.5 * s,
+                cap_w,
+                cap_h,
+                10.0 * s,
+                600,
+                ColorF::rgba(pal.text_primary.0, pal.text_primary.1, pal.text_primary.2, 0.92),
+                TextAlign::Center,
+                ParagraphAlign::Center,
+                false,
+                false,
+            );
+            d2d.draw_text(
+                "to stop",
+                (EDIT_X + 29.0) * s,
+                TOP_Y * s,
+                (EDIT_W - 30.0) * s,
+                TOP_H * s,
+                12.5 * s,
+                600,
+                ColorF::rgba(pal.text_secondary.0, pal.text_secondary.1, pal.text_secondary.2, 0.86),
+                TextAlign::Leading,
+                ParagraphAlign::Center,
+                false,
+                true,
+            );
+        } else if show_idle_hint_in_d2d {
+            let (lbl, col) = if edit_text_snapshot.is_empty() {
+                ("Control computer", pal.text_secondary)
+            } else {
+                (edit_text_snapshot.as_str(), pal.text_primary)
+            };
+            d2d.draw_text(
+                lbl,
+                EDIT_X * s,
+                TOP_Y * s,
+                EDIT_W * s,
+                TOP_H * s,
+                13.0 * s,
+                500,
+                ColorF::rgba(col.0, col.1, col.2, if edit_text_snapshot.is_empty() { 0.72 } else { 0.96 }),
+                TextAlign::Leading,
+                ParagraphAlign::Center,
+                false,
+                true,
+            );
+        }
+
+        // 2.3 Right Toolbar (`Skydive.xaml` `SubtleButtonStyle` — transparent at rest, subtle hover pill)
+        let hover_fill = if pal.dark {
+            ColorF::rgba(255, 255, 255, 0.08)
         } else {
-            pal.surface_btn
+            ColorF::rgba(0, 0, 0, 0.06)
         };
-        let r_fg = if self.hover == Hit::Reasoning {
-            pal.accent
+
+        // 2.3a Subtle Reasoning effort text button (`Low` / `Med` / `High` / `XHi`)
+        if self.hover == Hit::Reasoning {
+            d2d.fill_rounded_rect(
+                REASON_X * s,
+                REASON_Y * s,
+                REASON_W * s,
+                REASON_H * s,
+                12.0 * s,
+                hover_fill,
+            );
+        }
+        let r_col = if self.hover == Hit::Reasoning {
+            pal.text_primary
         } else {
             pal.text_secondary
         };
-        draw_glass_pill(
-            &mut self.canvas,
-            w,
-            h,
+        d2d.draw_text(
+            reason_lbl,
             REASON_X * s,
             REASON_Y * s,
             REASON_W * s,
             REASON_H * s,
-            13.0 * s,
-            r_bg,
-            r_bg,
-            0.96,
-            pal.pill_border,
-            0.8 * s,
-            None,
-        );
-        let reason_lbl = self.reasoning_short_label();
-        blend_gdi_text(
-            &mut self.canvas,
-            w,
-            h,
-            self.badge_font,
-            reason_lbl,
-            win32::RECT {
-                left: (REASON_X * s).round() as i32,
-                top: (REASON_Y * s).round() as i32,
-                right: ((REASON_X + REASON_W) * s).round() as i32,
-                bottom: ((REASON_Y + REASON_H) * s).round() as i32,
-            },
-            win32::DT_CENTER | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_NOPREFIX,
-            r_fg,
+            11.5 * s,
+            500,
+            ColorF::rgba(r_col.0, r_col.1, r_col.2, if self.hover == Hit::Reasoning { 0.96 } else { 0.78 }),
+            TextAlign::Center,
+            ParagraphAlign::Center,
+            false,
+            false,
         );
 
-        // 2.3 Menu / Settings Sliders button
-        let m_bg = if self.hover == Hit::Menu {
-            pal.surface_btn_hover
-        } else {
-            pal.surface_btn
-        };
-        let m_fg = if self.hover == Hit::Menu {
-            pal.accent
-        } else {
-            pal.text_secondary
-        };
-        draw_circle_aa(&mut self.canvas, w, h, MENU_CX * s, MENU_CY * s, MENU_R * s, m_bg.0, m_bg.1, m_bg.2, 0.96);
-        draw_sliders_icon(&mut self.canvas, w, h, MENU_CX * s, MENU_CY * s, 0.95 * s, m_fg);
-
-        // 2.4 Mic button with 4-bar animated waveform when speaking
+        // 2.3b Subtle Mic button (24×24, transparent at rest; 4-bar waveform when active & unmuted)
         let mcx = MIC_CX * s;
         let mcy = MIC_CY * s;
-        if mic_on && active && mic_lvl > 0.03 {
-            draw_circle_aa(
-                &mut self.canvas,
-                w,
-                h,
-                mcx,
-                mcy,
-                (MIC_R + 2.0 + mic_lvl * 5.0) * s,
-                pal.accent.0,
-                pal.accent.1,
-                pal.accent.2,
-                0.20 + mic_lvl * 0.22,
-            );
+        if self.hover == Hit::Mic {
+            d2d.fill_circle(mcx, mcy, MIC_R * s, hover_fill);
         }
-        let mic_bg = if mic_on {
-            if self.hover == Hit::Mic { pal.surface_btn_hover } else { pal.accent_soft_bg }
-        } else if self.hover == Hit::Mic {
-            pal.surface_btn_hover
+        let mic_fg = if mic_on {
+            if self.hover == Hit::Mic || active {
+                ColorF::rgba(pal.text_primary.0, pal.text_primary.1, pal.text_primary.2, 0.95)
+            } else {
+                ColorF::rgba(pal.text_secondary.0, pal.text_secondary.1, pal.text_secondary.2, 0.88)
+            }
         } else {
-            pal.surface_btn
+            ColorF::rgba(pal.text_muted.0, pal.text_muted.1, pal.text_muted.2, 0.70)
         };
-        let mic_fg = if mic_on { pal.accent } else { pal.text_muted };
-        draw_circle_aa(&mut self.canvas, w, h, mcx, mcy, MIC_R * s, mic_bg.0, mic_bg.1, mic_bg.2, 0.98);
-        if mic_on && active && mic_lvl > 0.04 {
-            draw_waveform_bars(&mut self.canvas, w, h, mcx, mcy, s, mic_lvl, self.anim_tick, mic_fg);
+        if mic_on && active {
+            // Official `Skydive.xaml` 4-bar Waveform (`Width=1.5`, `Spacing=2.5`, `CornerRadius=0.75`)
+            let offsets = [-4.5f32, -1.5, 1.5, 4.5];
+            let phases = [0.0f32, 1.5, 2.7, 0.9];
+            let idle_base = [4.2f32, 7.2, 5.6, 3.8];
+            let t = elapsed_s * 9.0;
+            for i in 0..4 {
+                let bar_h = if mic_lvl > 0.03 {
+                    let wave = 0.35 + 0.65 * (t + phases[i]).sin().abs();
+                    (3.4 + 11.0 * mic_lvl.min(1.0) * wave).clamp(3.4, 14.0) * s
+                } else {
+                    let breath = 0.85 + 0.22 * (elapsed_s * 2.8 + phases[i]).sin();
+                    (idle_base[i] * breath).clamp(3.0, 9.0) * s
+                };
+                let bw = 1.5 * s;
+                d2d.fill_rounded_rect(
+                    mcx + offsets[i] * s - bw * 0.5,
+                    mcy - bar_h * 0.5,
+                    bw,
+                    bar_h,
+                    0.75 * s,
+                    mic_fg,
+                );
+            }
         } else {
-            draw_mic_icon(&mut self.canvas, w, h, mcx, mcy, 0.95 * s, mic_fg, !mic_on);
+            // Crisp minimal 16×16 Direct2D mic vector glyph
+            d2d.draw_rounded_rect(
+                mcx - 2.3 * s,
+                mcy - 6.0 * s,
+                4.6 * s,
+                7.6 * s,
+                2.3 * s,
+                mic_fg,
+                1.35 * s,
+            );
+            d2d.draw_arc(
+                mcx,
+                mcy - 1.2 * s,
+                4.8 * s,
+                0.15,
+                std::f32::consts::PI - 0.30,
+                mic_fg,
+                1.35 * s,
+            );
+            d2d.draw_line(mcx, mcy + 3.6 * s, mcx, mcy + 6.2 * s, mic_fg, 1.35 * s);
+            d2d.draw_line(mcx - 2.4 * s, mcy + 6.2 * s, mcx + 2.4 * s, mcy + 6.2 * s, mic_fg, 1.35 * s);
+            if !mic_on {
+                d2d.draw_line(
+                    mcx - 5.6 * s,
+                    mcy - 5.6 * s,
+                    mcx + 5.6 * s,
+                    mcy + 5.6 * s,
+                    ColorF::rgba(255, 108, 114, 0.90),
+                    1.4 * s,
+                );
+            }
         }
 
-        // 2.5 Primary Start / Stop Action Button
+        // 2.3c Primary Start / Stop button (`24×24`, exact `ComposerAction` / `ComposerStopTemplate`)
         let acx = ACT_CX * s;
         let acy = ACT_CY * s;
         if active {
@@ -1499,117 +1710,85 @@ impl AppState {
             } else {
                 pal.stop_bg
             };
-            draw_circle_aa(&mut self.canvas, w, h, acx, acy, ACT_R * s, stop_bg.0, stop_bg.1, stop_bg.2, 1.0);
-            draw_rounded_rect_aa(
-                &mut self.canvas,
-                w,
-                h,
-                acx,
-                acy,
-                5.8 * s,
-                5.8 * s,
-                2.0 * s,
-                pal.stop_glyph.0,
-                pal.stop_glyph.1,
-                pal.stop_glyph.2,
-                1.0,
+            d2d.fill_circle(acx, acy, ACT_R * s, ColorF::rgba(stop_bg.0, stop_bg.1, stop_bg.2, 1.0));
+            // Exact `ComposerStopGlyphStyle`: 9×9 DIP, CornerRadius=1.75
+            let sq = 8.8 * s;
+            d2d.fill_rounded_rect(
+                acx - sq * 0.5,
+                acy - sq * 0.5,
+                sq,
+                sq,
+                1.75 * s,
+                ColorF::rgba(pal.stop_glyph.0, pal.stop_glyph.1, pal.stop_glyph.2, 1.0),
             );
         } else {
-            let play_bg = if self.hover == Hit::Action {
+            let act_bg = if self.hover == Hit::Action {
                 pal.accent_hover
             } else {
                 pal.accent
             };
-            draw_circle_aa(&mut self.canvas, w, h, acx, acy, ACT_R * s, play_bg.0, play_bg.1, play_bg.2, 1.0);
-            draw_play_triangle(&mut self.canvas, w, h, acx + 1.0 * s, acy, 6.4 * s, pal.accent_text);
+            d2d.fill_circle(acx, acy, ACT_R * s, ColorF::rgba(act_bg.0, act_bg.1, act_bg.2, 1.0));
+            // Sleek upward send/launch arrow (matching ChatGPT/Skydive composer action)
+            let fg = ColorF::rgba(pal.accent_text.0, pal.accent_text.1, pal.accent_text.2, 1.0);
+            d2d.draw_line(acx, acy + 4.0 * s, acx, acy - 4.0 * s, fg, 1.65 * s);
+            d2d.draw_line(acx - 3.6 * s, acy - 0.6 * s, acx, acy - 4.2 * s, fg, 1.65 * s);
+            d2d.draw_line(acx + 3.6 * s, acy - 0.6 * s, acx, acy - 4.2 * s, fg, 1.65 * s);
         }
 
-        // 2.6 Refined corner × Close button (sleek dark/light floating chip)
-        let ccx = CLOSE_CX * s;
-        let ccy = CLOSE_CY * s;
-        let close_bg = if self.hover == Hit::Close {
-            (225, 29, 72)
-        } else {
-            pal.pill_bg_top
-        };
-        let close_fg = if self.hover == Hit::Close {
-            (255, 255, 255)
-        } else {
-            pal.text_secondary
-        };
-        draw_colored_shadow_pill(
-            &mut self.canvas,
-            w,
-            h,
-            (CLOSE_CX - CLOSE_R) * s,
-            (CLOSE_CY - CLOSE_R) * s,
-            CLOSE_R * 2.0 * s,
-            CLOSE_R * 2.0 * s,
-            CLOSE_R * s,
-            1.5 * s,
-            4.5 * s,
-            pal.shadow_rgb,
-            pal.shadow_alpha * 0.7,
-        );
-        draw_glass_pill(
-            &mut self.canvas,
-            w,
-            h,
-            (CLOSE_CX - CLOSE_R) * s,
-            (CLOSE_CY - CLOSE_R) * s,
-            CLOSE_R * 2.0 * s,
-            CLOSE_R * 2.0 * s,
-            CLOSE_R * s,
-            close_bg,
-            close_bg,
-            0.98,
-            if self.hover == Hit::Close { (244, 63, 94) } else { pal.pill_border },
-            1.0 * s,
-            None,
-        );
-        let xr = 3.5 * s;
-        draw_segment_aa(&mut self.canvas, w, h, ccx - xr, ccy - xr, ccx + xr, ccy + xr, 1.4 * s, close_fg);
-        draw_segment_aa(&mut self.canvas, w, h, ccx + xr, ccy - xr, ccx - xr, ccy + xr, 1.4 * s, close_fg);
+        // 2.4 Official Hover-Only Close (`×`) button (`CloseButton`: 20×20, CornerRadius=10, hidden at rest!)
+        if hovered_any {
+            let ccx = CLOSE_CX * s;
+            let ccy = CLOSE_CY * s;
+            let (cbg, ca) = if pal.dark {
+                ((44, 44, 44), 0.90) // CloseFaceFill #D92C2C2C
+            } else {
+                ((252, 252, 252), 0.94) // #EAFCFCFC
+            };
+            d2d.draw_soft_shadow_rounded_rect(
+                (CLOSE_CX - CLOSE_R) * s,
+                (CLOSE_CY - CLOSE_R) * s,
+                (CLOSE_R * 2.0) * s,
+                (CLOSE_R * 2.0) * s,
+                CLOSE_R * s,
+                1.5 * s,
+                4.5 * s,
+                pal.shadow_rgb,
+                pal.shadow_alpha * 0.7,
+            );
+            d2d.fill_circle(ccx, ccy, CLOSE_R * s, ColorF::rgba(cbg.0, cbg.1, cbg.2, ca));
+            if self.hover == Hit::Close {
+                d2d.fill_circle(ccx, ccy, CLOSE_R * s, hover_fill);
+            }
+            d2d.draw_circle(ccx, ccy, (CLOSE_R - 0.5) * s, hairline, 1.0 * s);
+            let xr = 3.3 * s;
+            let xalpha = if self.hover == Hit::Close { 1.0 } else { 0.85 };
+            let xcol = if pal.dark {
+                ColorF::rgba(255, 255, 255, xalpha)
+            } else {
+                ColorF::rgba(27, 27, 27, xalpha)
+            };
+            d2d.draw_line(ccx - xr, ccy - xr, ccx + xr, ccy + xr, xcol, 1.45 * s);
+            d2d.draw_line(ccx + xr, ccy - xr, ccx - xr, ccy + xr, xcol, 1.45 * s);
+        }
 
-        present_layered_argb(
-            self.hwnd,
-            self.win_x,
-            self.win_y,
-            self.win_w,
-            self.win_h,
-            &self.canvas,
-        );
+        if d2d.end_draw().is_ok() {
+            d2d.present_to_layered(self.hwnd, self.win_x, self.win_y);
+        }
         self.dirty = false;
     }
 
     fn save_ui_screenshot(&self, path: &str) {
-        let w = self.win_w as usize;
-        let h = self.win_h as usize;
-        let mut comp = self.canvas.clone();
-        let edit_r = win32::RECT {
-            left: self.px(EDIT_X),
-            top: self.px(EDIT_Y),
-            right: self.px(EDIT_X + EDIT_W),
-            bottom: self.px(EDIT_Y + EDIT_H),
+        let Some(ref d2d) = self.d2d else {
+            return;
         };
-        let prompt = self.read_edit_text();
-        let (label, col) = if prompt.is_empty() {
-            ("Control computer · 输入或说出指令", self.palette.text_muted)
+        let w = d2d.width() as usize;
+        let h = d2d.height() as usize;
+        let bg = if self.palette.dark {
+            (22, 24, 28)
         } else {
-            (prompt.as_str(), self.palette.text_primary)
+            (236, 239, 244)
         };
-        blend_gdi_text(
-            &mut comp,
-            w,
-            h,
-            self.edit_font,
-            label,
-            edit_r,
-            win32::DT_LEFT | win32::DT_VCENTER | win32::DT_SINGLELINE | win32::DT_END_ELLIPSIS | win32::DT_NOPREFIX,
-            col,
-        );
-        let bg = if self.palette.dark { (11, 15, 25) } else { (236, 241, 248) };
-        match capture::save_bgra_composited_png(path, &comp, w, h, bg) {
+        match capture::save_bgra_composited_png(path, d2d.pixels(), w, h, bg) {
             Ok(_) => logx::info("UI", &format!("Saved UI screenshot -> {}", path)),
             Err(e) => logx::warn("UI", &format!("Failed saving UI screenshot: {}", e)),
         }
@@ -1732,14 +1911,14 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
         PILL_HWND_RAW.store(hwnd as isize, Ordering::Release);
         EDIT_HWND_RAW.store(edit_hwnd as isize, Ordering::Release);
 
-        let edit_ctrl_font = create_cjk_control_font(15.0 * scale, win32::FW_NORMAL);
-        let edit_font = create_ui_font("Inter", 15.0 * scale, win32::FW_NORMAL);
-        let text_font = create_ui_font("Inter", 13.0 * scale, win32::FW_MEDIUM);
-        let badge_font = create_ui_font("Inter", 11.2 * scale, win32::FW_SEMIBOLD);
-        let btn_font = create_ui_font("Inter", 12.0 * scale, win32::FW_SEMIBOLD);
+        let edit_ctrl_font = create_cjk_control_font(13.5 * scale, win32::FW_NORMAL);
+        let edit_font = create_ui_font("Inter", 13.5 * scale, win32::FW_NORMAL);
+        let text_font = create_ui_font("Inter", 11.5 * scale, win32::FW_MEDIUM);
+        let badge_font = create_ui_font("Inter", 10.5 * scale, win32::FW_SEMIBOLD);
+        let btn_font = create_ui_font("Inter", 11.0 * scale, win32::FW_SEMIBOLD);
 
         win32::SendMessageW(edit_hwnd, win32::WM_SETFONT, edit_ctrl_font as usize, 1);
-        let cue = win32::wide("Control computer · 输入或说出指令");
+        let cue = win32::wide("Control computer");
         win32::SendMessageW(edit_hwnd, win32::EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         if !opts.initial_prompt.is_empty() {
             let init_w = win32::wide(&opts.initial_prompt);
@@ -1897,7 +2076,9 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             notice_action_rect: RectF::default(),
             notice_dismiss_rect: RectF::default(),
             dirty: true,
-            canvas: Vec::new(),
+            edit_visible: true,
+            d2d: D2dSurface::new(win_w, win_h).ok(),
+            started_at: std::time::Instant::now(),
         });
 
         state.install_tray_icon();
@@ -1912,13 +2093,15 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
         win32::SetWindowLongPtrW(hwnd, win32::GWLP_USERDATA, state_ptr as isize);
         win32::SetWindowLongPtrW(edit_hwnd, win32::GWLP_USERDATA, state_ptr as isize);
 
-        win32::SetTimer(hwnd, TIMER_ID, 45, ptr::null());
+        win32::SetTimer(hwnd, TIMER_ID, 33, ptr::null());
         if let Some(ms) = (*state_ptr).opts.smoke_ui_ms {
             win32::SetTimer(hwnd, SMOKE_TIMER_ID, ms.max(100) as u32, ptr::null());
         }
 
         win32::ShowWindow(hwnd, win32::SW_SHOWNOACTIVATE);
-        win32::ShowWindow(edit_hwnd, win32::SW_SHOWNOACTIVATE);
+        if (*state_ptr).edit_visible {
+            win32::ShowWindow(edit_hwnd, win32::SW_SHOWNOACTIVATE);
+        }
         logx::info(
             "UI",
             &format!(
@@ -2117,12 +2300,13 @@ unsafe extern "system" fn main_wnd_proc(
             let cursor = match hit {
                 Hit::Blossom
                 | Hit::Reasoning
-                | Hit::Menu
                 | Hit::Mic
                 | Hit::Action
                 | Hit::Close
                 | Hit::NoticeAction
-                | Hit::NoticeDismiss => win32::IDC_HAND,
+                | Hit::NoticeDismiss
+                | Hit::StatusBar => win32::IDC_HAND,
+                Hit::InputArea => win32::IDC_IBEAM,
                 _ => win32::IDC_ARROW,
             };
             win32::SetCursor(win32::LoadCursorW(ptr::null_mut(), cursor));
@@ -2146,12 +2330,15 @@ unsafe extern "system" fn main_wnd_proc(
                 Hit::Action => st.on_action_button(),
                 Hit::Blossom => st.on_open_panel(),
                 Hit::Reasoning => st.cycle_reasoning(),
-                Hit::Menu => {
-                    let mut pt = win32::POINT::default();
-                    win32::GetCursorPos(&mut pt);
-                    st.show_context_menu(pt.x, pt.y);
-                }
                 Hit::Mic => st.on_toggle_mic(),
+                Hit::InputArea => {
+                    st.edit_visible = true;
+                    win32::ShowWindow(st.edit_hwnd, win32::SW_SHOW);
+                    let _ = win32::SetForegroundWindow(st.edit_hwnd);
+                    win32::SetFocus(st.edit_hwnd);
+                    st.dirty = true;
+                    st.render();
+                }
                 Hit::NoticeDismiss => {
                     match &mut st.phase {
                         UiPhase::Live {
@@ -2183,15 +2370,25 @@ unsafe extern "system" fn main_wnd_proc(
                     UiPhase::Live { stall_warning: Some(_), .. } => {
                         st.on_reconnect_live();
                     }
-                    UiPhase::Live { .. } => {
-                        popups::open_task_notes_window(st.shared.clone());
-                    }
                     UiPhase::Finished(_) => {
                         popups::open_feedback_window(st.shared.clone());
                     }
                     _ => {}
                 },
-                Hit::Drag | Hit::StatusBar => {
+                Hit::StatusBar => {
+                    if matches!(st.phase, UiPhase::Live { safety_blocked: None, stall_warning: None, .. }) {
+                        popups::open_task_notes_window(st.shared.clone());
+                    } else {
+                        st.dragging = true;
+                        win32::GetCursorPos(&mut st.drag_start_cursor);
+                        st.drag_start_win = win32::POINT {
+                            x: st.win_x,
+                            y: st.win_y,
+                        };
+                        win32::SetCapture(hwnd);
+                    }
+                }
+                Hit::Drag => {
                     st.dragging = true;
                     win32::GetCursorPos(&mut st.drag_start_cursor);
                     st.drag_start_win = win32::POINT {
