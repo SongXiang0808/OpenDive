@@ -89,6 +89,7 @@ pub fn restore_external_foreground() {
 }
 
 pub fn set_pill_click_through(passthrough: bool) {
+    overlay::overlay().set_click_through(passthrough);
     for slot in [&PILL_HWND_RAW, &EDIT_HWND_RAW] {
         let raw = slot.load(Ordering::Acquire);
         if raw != 0 {
@@ -646,6 +647,7 @@ impl AppState {
                 self.hwnd,
                 ptr::null(),
             ) as usize;
+            let _ = win32::PostMessageW(self.hwnd, win32::WM_NULL, 0, 0);
             win32::DestroyMenu(menu);
 
             match cmd {
@@ -757,7 +759,18 @@ impl AppState {
     }
 
     fn on_open_panel(&self) {
-        if let Some(url) = self.shared.panel_url() {
+        let url = self.shared.panel_url().or_else(|| {
+            let port = self
+                .opts
+                .panel_port
+                .unwrap_or_else(|| self.shared.store.lock().map(|s| s.settings().panel_port).unwrap_or(17891));
+            logx::warn(
+                "UI",
+                &format!("panel_url not cached yet; falling back to http://127.0.0.1:{}", port),
+            );
+            Some(format!("http://127.0.0.1:{}", port))
+        });
+        if let Some(url) = url {
             logx::info("UI", &format!("Opening management panel: {}", url));
             web::open_in_browser(&url);
         }
@@ -1804,7 +1817,7 @@ impl AppState {
             nid.uID = 1;
             nid.uFlags = win32::NIF_MESSAGE | win32::NIF_ICON | win32::NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = win32::LoadIconW(ptr::null_mut(), win32::IDI_APPLICATION);
+            nid.hIcon = win32::load_app_icon(true);
             let tip = win32::wide("OpenDive · Skydive AI 桌面助手（右键菜单）");
             let n = tip.len().min(nid.szTip.len() - 1);
             nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -1858,12 +1871,12 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: win32::load_app_icon(false),
             hCursor: win32::LoadCursorW(ptr::null_mut(), win32::IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: win32::load_app_icon(true),
         };
         win32::RegisterClassExW(&wc);
 

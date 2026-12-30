@@ -58,12 +58,22 @@ pub async fn start_panel_server(
 }
 
 pub fn open_in_browser(url: &str) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    if let Err(err) = crate::platform::win32::open_url_in_default_browser(url) {
+        logx::warn(
+            "WEB",
+            &format!("ShellExecuteW failed for {} ({}); falling back to rundll32", url, err),
+        );
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let fallback_ok = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok();
+        if !fallback_ok {
+            let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+        }
+    }
 }
 
 struct HttpRequest {

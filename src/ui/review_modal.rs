@@ -799,12 +799,12 @@ fn run_review_modal_window(review: PendingReview, broker: Arc<ReviewBroker>, the
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: win32::load_app_icon(false),
             hCursor: win32::LoadCursorW(ptr::null_mut(), win32::IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: cls.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: win32::load_app_icon(true),
         };
         win32::RegisterClassExW(&wc);
 

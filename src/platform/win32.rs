@@ -172,22 +172,33 @@ pub const SWP_FRAMECHANGED: UINT = 0x0020;
 pub const SWP_HIDEWINDOW: UINT = 0x0080;
 
 pub const SW_SHOW: i32 = 5;
+pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_MAXIMIZE: i32 = 3;
 pub const SW_MINIMIZE: i32 = 6;
 pub const SW_RESTORE: i32 = 9;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_HIDE: i32 = 0;
+pub const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+pub const IMAGE_ICON: UINT = 1;
+pub const LR_DEFAULTSIZE: UINT = 0x0040;
+pub const LR_SHARED: UINT = 0x8000;
+pub const SM_CXSMICON: i32 = 49;
+pub const SM_CYSMICON: i32 = 50;
+pub const SM_CXICON: i32 = 11;
+pub const SM_CYICON: i32 = 12;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
 pub const SWP_NOSIZE: UINT = 0x0001;
 pub const HWND_TOPMOST: HWND = (-1isize) as HWND;
 
+pub const WM_NULL: UINT = 0x0000;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_MOVE: UINT = 0x0003;
 pub const WM_SIZE: UINT = 0x0005;
 pub const WM_SETFOCUS: UINT = 0x0007;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_MOUSEACTIVATE: UINT = 0x0021;
 pub const WM_SETFONT: UINT = 0x0030;
 pub const WM_NCHITTEST: UINT = 0x0084;
@@ -220,6 +231,7 @@ pub const GWLP_USERDATA: i32 = -21;
 pub const IDC_ARROW: *const u16 = 32512 as *const u16;
 pub const IDC_HAND: *const u16 = 32649 as *const u16;
 pub const IDC_IBEAM: *const u16 = 32513 as *const u16;
+pub const IDC_SIZEALL: *const u16 = 32646 as *const u16;
 pub const CS_DBLCLKS: UINT = 0x0008;
 pub const TME_LEAVE: DWORD = 0x0000_0002;
 pub const GWL_EXSTYLE: i32 = -20;
@@ -806,6 +818,14 @@ extern "system" {
     pub fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: UINT, vk: UINT) -> BOOL;
     pub fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
     pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
+    pub fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        r#type: UINT,
+        cx: i32,
+        cy: i32,
+        fuLoad: UINT,
+    ) -> HANDLE;
     pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
@@ -959,6 +979,14 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *const NOTIFYICONDATAW) -> BOOL;
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
 }
 
 #[link(name = "advapi32")]
@@ -1022,6 +1050,144 @@ extern "system" {
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Loads the embedded OpenDive application icon (Win32 resource ID 1) at the requested size
+/// (`small = true` uses `SM_CXSMICON` for tray/titlebar; `false` uses `SM_CXICON` for taskbar/Alt+Tab).
+/// Falls back cleanly to `IDI_APPLICATION` if no resource is linked (e.g. in unit-test binaries).
+pub fn load_app_icon(small: bool) -> HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cx = GetSystemMetrics(if small { SM_CXSMICON } else { SM_CXICON }).max(if small { 16 } else { 32 });
+        let cy = GetSystemMetrics(if small { SM_CYSMICON } else { SM_CYICON }).max(if small { 16 } else { 32 });
+        let icon = LoadImageW(
+            hinst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        ) as HICON;
+        if !icon.is_null() {
+            return icon;
+        }
+        LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+    }
+}
+
+/// Opens a URL or file in the system default handler using native Win32 `ShellExecuteW`
+/// (avoids spawning `cmd.exe /C start`, which fails silently from tray menus or hooked processes).
+pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    let op = wide("open");
+    let target = wide(url);
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let res = ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        if res > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed with code {}", res))
+        }
+    }
+}
+
+/// Fast screen-region pixel sampler: captures a downsampled 12x12 grid of the live desktop
+/// under `(x, y, w, h)` and returns average `(r, g, b, relative_luminance)` in ~0.2ms.
+/// Used by the annotation overlay to adapt label backdrop color/contrast to underlying content.
+pub fn sample_screen_region_rgb(x: i32, y: i32, w: i32, h: i32) -> Option<(u8, u8, u8, f32)> {
+    const GRID: i32 = 12;
+    unsafe {
+        let scr_w = GetSystemMetrics(SM_CXSCREEN);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN);
+        if scr_w <= 0 || scr_h <= 0 {
+            return None;
+        }
+        let sx = x.clamp(0, scr_w - 1);
+        let sy = y.clamp(0, scr_h - 1);
+        let sw = w.max(8).min(scr_w - sx).max(1);
+        let sh = h.max(8).min(scr_h - sy).max(1);
+
+        let hdc_screen = GetDC(std::ptr::null_mut());
+        if hdc_screen.is_null() {
+            return None;
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_null() {
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as DWORD;
+        bmi.bmiHeader.biWidth = GRID;
+        bmi.bmiHeader.biHeight = -GRID;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(
+            hdc_mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbm.is_null() || bits.is_null() {
+            DeleteDC(hdc_mem);
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            return None;
+        }
+        let old = SelectObject(hdc_mem, hbm);
+        SetStretchBltMode(hdc_mem, HALFTONE);
+        let ok = StretchBlt(
+            hdc_mem,
+            0,
+            0,
+            GRID,
+            GRID,
+            hdc_screen,
+            sx,
+            sy,
+            sw,
+            sh,
+            SRCCOPY,
+        );
+        let result = if ok != 0 {
+            let pixels = std::slice::from_raw_parts(bits as *const u8, (GRID * GRID * 4) as usize);
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let count = (GRID * GRID) as u64;
+            for px in pixels.chunks_exact(4) {
+                sum_b += px[0] as u64;
+                sum_g += px[1] as u64;
+                sum_r += px[2] as u64;
+            }
+            let r = (sum_r / count) as u8;
+            let g = (sum_g / count) as u8;
+            let b = (sum_b / count) as u8;
+            let luma = (0.2126 * (r as f32 / 255.0)
+                + 0.7152 * (g as f32 / 255.0)
+                + 0.0722 * (b as f32 / 255.0))
+                .clamp(0.0, 1.0);
+            Some((r, g, b, luma))
+        } else {
+            None
+        };
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(std::ptr::null_mut(), hdc_screen);
+        result
+    }
 }
 
 pub fn enable_dpi_awareness() {

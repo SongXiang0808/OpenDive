@@ -199,12 +199,12 @@ fn run_task_notes_loop(shared: Arc<SharedAppState>) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: win32::load_app_icon(false),
             hCursor: win32::LoadCursorW(ptr::null_mut(), win32::IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: cls.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: win32::load_app_icon(true),
         };
         win32::RegisterClassExW(&wc);
 
@@ -497,12 +497,12 @@ fn run_feedback_loop(shared: Arc<SharedAppState>) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: win32::load_app_icon(false),
             hCursor: win32::LoadCursorW(ptr::null_mut(), win32::IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: cls.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: win32::load_app_icon(true),
         };
         win32::RegisterClassExW(&wc);
 

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static OVERLAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static OVERLAY_FORCE_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CONTROLLER: OnceLock<Arc<OverlayController>> = OnceLock::new();
 
 pub fn overlay() -> Arc<OverlayController> {
@@ -97,6 +98,8 @@ pub enum DrawPrimitive {
         size: f32,
         emphasized: bool,
         bg: Option<(u8, u8, u8, f32)>,
+        /// Average RGB + relative luminance sampled from the desktop region underneath this label.
+        sampled_bg: Option<(u8, u8, u8, f32)>,
     },
 }
 
@@ -270,6 +273,7 @@ impl DrawPrimitive {
                 size,
                 emphasized,
                 bg,
+                sampled_bg,
                 ..
             } => Self::Label {
                 id: None,
@@ -280,7 +284,33 @@ impl DrawPrimitive {
                 size: *size,
                 emphasized: *emphasized,
                 bg: *bg,
+                sampled_bg: *sampled_bg,
             },
+        }
+    }
+
+    fn translate_in_place(&mut self, dx: f32, dy: f32) {
+        match self {
+            Self::BgPolyline { points, .. } | Self::Polyline { points, .. } => {
+                for p in points.iter_mut() {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
+            Self::Rect { x1, y1, x2, y2, .. } | Self::Platter { x1, y1, x2, y2, .. } => {
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Self::Circle { cx, cy, .. } | Self::Arc { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            Self::Label { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
         }
     }
 }
@@ -303,6 +333,37 @@ struct ClickRipple {
     color: (u8, u8, u8),
 }
 
+#[derive(Clone, Debug)]
+struct HitTarget {
+    key_uid: u64,
+    uids: Vec<u64>,
+    rect: (f32, f32, f32, f32),
+    close_cx: f32,
+    close_cy: f32,
+    close_r: f32,
+    is_light_chrome: bool,
+    is_label_card: bool,
+    has_explicit_bg: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayHitResult {
+    None,
+    Body(u64),
+    Close(u64),
+}
+
+#[derive(Clone, Debug)]
+struct OverlayDragState {
+    key_uid: u64,
+    uids: Vec<u64>,
+    is_label_card: bool,
+    has_explicit_bg: bool,
+    last_x: i32,
+    last_y: i32,
+    moved_dist: f32,
+}
+
 #[derive(Default)]
 struct OverlayScene {
     enabled: bool,
@@ -319,6 +380,15 @@ struct OverlayScene {
     clipboard: (Vec<DrawPrimitive>, (f32, f32)),
     primitives: Vec<DrawPrimitive>,
     primitive_times: Vec<Instant>,
+    primitive_uids: Vec<u64>,
+    next_uid: u64,
+    /// Interactive hover / selection / drag / close hitboxes computed on each render pass.
+    hit_targets: Vec<HitTarget>,
+    hovered_uid: Option<u64>,
+    hovered_close: bool,
+    selected_uid: Option<u64>,
+    drag_state: Option<OverlayDragState>,
+    tracking_leave: bool,
     confirm_ring: Option<ConfirmTargetRing>,
     ripples: Vec<ClickRipple>,
     cursor_angle_deg: f32,
@@ -355,21 +425,182 @@ impl OverlayScene {
             .any(|p| matches!(p, DrawPrimitive::Label { .. }))
     }
 
-    fn has_active_primitive_animation(&self) -> bool {
-        let now = Instant::now();
-        self.primitive_times
-            .iter()
-            .any(|t| now.saturating_duration_since(*t) < Duration::from_millis(380))
+    fn alloc_uid(&mut self) -> u64 {
+        self.next_uid = self.next_uid.wrapping_add(1).max(1);
+        self.next_uid
     }
 
-    fn upsert(&mut self, item: DrawPrimitive) {
-        let now = Instant::now();
+    fn ensure_parallel_vecs(&mut self, now: Instant) {
         if self.primitive_times.len() != self.primitives.len() {
             self.primitive_times.resize(self.primitives.len(), now);
         }
+        while self.primitive_uids.len() < self.primitives.len() {
+            let uid = self.alloc_uid();
+            self.primitive_uids.push(uid);
+        }
+        if self.primitive_uids.len() > self.primitives.len() {
+            self.primitive_uids.truncate(self.primitives.len());
+        }
+    }
+
+    fn has_active_primitive_animation(&self) -> bool {
+        let now = Instant::now();
+        self.primitives.iter().enumerate().any(|(i, p)| {
+            let age = self
+                .primitive_times
+                .get(i)
+                .map(|t| now.saturating_duration_since(*t).as_secs_f32())
+                .unwrap_or(10.0);
+            match p {
+                DrawPrimitive::Label { text, .. } => age < label_reveal_duration_s(text) + 0.08,
+                _ => age < 0.38,
+            }
+        })
+    }
+
+    fn hit_test_point(&self, px: f32, py: f32) -> OverlayHitResult {
+        // Prioritize the visible `×` dismiss badge on currently hovered or selected annotations.
+        for active_uid in [self.hovered_uid, self.selected_uid].into_iter().flatten() {
+            if let Some(t) = self.hit_targets.iter().find(|h| h.key_uid == active_uid) {
+                let d = (px - t.close_cx).hypot(py - t.close_cy);
+                if d <= t.close_r + 4.5 {
+                    return OverlayHitResult::Close(t.key_uid);
+                }
+            }
+        }
+        // Check front-most to back-most annotation bodies.
+        for t in self.hit_targets.iter().rev() {
+            let (x, y, w, h) = t.rect;
+            let pad = if t.is_label_card { 3.0 } else { 6.0 };
+            if px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad {
+                return OverlayHitResult::Body(t.key_uid);
+            }
+        }
+        OverlayHitResult::None
+    }
+
+    fn remove_uids(&mut self, uids: &[u64]) -> bool {
+        if uids.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.ensure_parallel_vecs(now);
+        let mut next_prims = Vec::with_capacity(self.primitives.len());
+        let mut next_times = Vec::with_capacity(self.primitives.len());
+        let mut next_uids = Vec::with_capacity(self.primitives.len());
+        let mut removed = false;
+        for ((p, t), u) in self
+            .primitives
+            .drain(..)
+            .zip(self.primitive_times.drain(..))
+            .zip(self.primitive_uids.drain(..))
+        {
+            if uids.contains(&u) {
+                removed = true;
+            } else {
+                next_prims.push(p);
+                next_times.push(t);
+                next_uids.push(u);
+            }
+        }
+        self.primitives = next_prims;
+        self.primitive_times = next_times;
+        self.primitive_uids = next_uids;
+        if removed {
+            if self.hovered_uid.is_some_and(|u| uids.contains(&u)) {
+                self.hovered_uid = None;
+                self.hovered_close = false;
+            }
+            if self.selected_uid.is_some_and(|u| uids.contains(&u)) {
+                self.selected_uid = None;
+            }
+            if self
+                .drag_state
+                .as_ref()
+                .is_some_and(|d| uids.contains(&d.key_uid))
+            {
+                self.drag_state = None;
+            }
+            self.hit_targets.retain(|h| !uids.contains(&h.key_uid));
+            self.selected_indices.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    fn translate_uids(&mut self, uids: &[u64], dx: f32, dy: f32) -> bool {
+        if uids.is_empty() || (dx.abs() < 0.01 && dy.abs() < 0.01) {
+            return false;
+        }
+        let now = Instant::now();
+        self.ensure_parallel_vecs(now);
+        let mut moved = false;
+        for (p, &u) in self.primitives.iter_mut().zip(self.primitive_uids.iter()) {
+            if uids.contains(&u) {
+                p.translate_in_place(dx, dy);
+                moved = true;
+            }
+        }
+        if moved {
+            for t in &mut self.hit_targets {
+                if uids.contains(&t.key_uid) {
+                    t.rect.0 += dx;
+                    t.rect.1 += dy;
+                    t.close_cx += dx;
+                    t.close_cy += dy;
+                }
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
+        moved
+    }
+
+    fn update_label_sampled_bg(&mut self, uids: &[u64], sampled: Option<(u8, u8, u8, f32)>) {
+        if uids.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (p, &u) in self.primitives.iter_mut().zip(self.primitive_uids.iter()) {
+            if uids.contains(&u) {
+                if let DrawPrimitive::Label {
+                    bg: None,
+                    sampled_bg,
+                    ..
+                } = p
+                {
+                    if *sampled_bg != sampled {
+                        *sampled_bg = sampled;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn upsert(&mut self, mut item: DrawPrimitive) {
+        let now = Instant::now();
+        self.ensure_parallel_vecs(now);
         if let Some(id) = item.id().map(str::to_string) {
             if let Some(pos) = self.primitives.iter().position(|p| p.id() == Some(id.as_str())) {
-                // Preserve original creation timestamp so live `delta` text updates never re-pop
+                // Preserve original creation timestamp and sampled desktop color across live `delta` updates
+                if let (
+                    DrawPrimitive::Label {
+                        sampled_bg: old_sampled,
+                        ..
+                    },
+                    DrawPrimitive::Label {
+                        sampled_bg: new_sampled,
+                        ..
+                    },
+                ) = (&self.primitives[pos], &mut item)
+                {
+                    if old_sampled.is_some() {
+                        *new_sampled = *old_sampled;
+                    }
+                }
                 self.primitives[pos] = item;
                 self.revision = self.revision.wrapping_add(1);
                 return;
@@ -387,17 +618,41 @@ impl OverlayScene {
                     } => (*px - *x).abs() < 4.0 && (*py - *y).abs() < 4.0 && pt == text,
                     _ => false,
                 }) {
+                    if let (
+                        DrawPrimitive::Label {
+                            sampled_bg: old_sampled,
+                            ..
+                        },
+                        DrawPrimitive::Label {
+                            sampled_bg: new_sampled,
+                            ..
+                        },
+                    ) = (&self.primitives[pos], &mut item)
+                    {
+                        if old_sampled.is_some() {
+                            *new_sampled = *old_sampled;
+                        }
+                    }
                     self.primitives[pos] = item;
                     self.revision = self.revision.wrapping_add(1);
                     return;
                 }
             }
         }
+        let uid = self.alloc_uid();
         self.primitives.push(item);
         self.primitive_times.push(now);
+        self.primitive_uids.push(uid);
         if self.primitives.len() > 256 {
+            let dropped = self.primitive_uids.remove(0);
             self.primitives.remove(0);
             self.primitive_times.remove(0);
+            if self.hovered_uid == Some(dropped) {
+                self.hovered_uid = None;
+            }
+            if self.selected_uid == Some(dropped) {
+                self.selected_uid = None;
+            }
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -409,15 +664,20 @@ impl OverlayScene {
             return false;
         }
         let now = Instant::now();
-        if self.primitive_times.len() != self.primitives.len() {
-            self.primitive_times.resize(self.primitives.len(), now);
-        }
+        self.ensure_parallel_vecs(now);
         let mut next = Vec::with_capacity(self.primitives.len());
         let mut next_times = Vec::with_capacity(self.primitives.len());
+        let mut next_uids = Vec::with_capacity(self.primitives.len());
         let mut changed = false;
+        let old_prims = std::mem::take(&mut self.primitives);
         let old_times: Vec<Instant> = self.primitive_times.drain(..).collect();
+        let old_uids: Vec<u64> = self.primitive_uids.drain(..).collect();
 
-        for (prim, ts) in self.primitives.drain(..).zip(old_times.into_iter()) {
+        for ((prim, ts), uid) in old_prims
+            .into_iter()
+            .zip(old_times.into_iter())
+            .zip(old_uids.into_iter())
+        {
             match prim {
                 DrawPrimitive::BgPolyline {
                     id,
@@ -435,6 +695,7 @@ impl OverlayScene {
                             width,
                         });
                         next_times.push(ts);
+                        next_uids.push(uid);
                     } else {
                         changed = true;
                         for seg in pieces {
@@ -445,6 +706,8 @@ impl OverlayScene {
                                 width,
                             });
                             next_times.push(ts);
+                            let nu = self.alloc_uid();
+                            next_uids.push(nu);
                         }
                     }
                 }
@@ -464,6 +727,7 @@ impl OverlayScene {
                             width,
                         });
                         next_times.push(ts);
+                        next_uids.push(uid);
                     } else {
                         changed = true;
                         for seg in pieces {
@@ -474,6 +738,8 @@ impl OverlayScene {
                                 width,
                             });
                             next_times.push(ts);
+                            let nu = self.alloc_uid();
+                            next_uids.push(nu);
                         }
                     }
                 }
@@ -490,6 +756,7 @@ impl OverlayScene {
                     } else {
                         next.push(other);
                         next_times.push(ts);
+                        next_uids.push(uid);
                     }
                 }
             }
@@ -497,8 +764,13 @@ impl OverlayScene {
 
         self.primitives = next;
         self.primitive_times = next_times;
+        self.primitive_uids = next_uids;
         if changed {
             self.selected_indices.clear();
+            self.hovered_uid = None;
+            self.hovered_close = false;
+            self.selected_uid = None;
+            self.drag_state = None;
             self.revision = self.revision.wrapping_add(1);
         }
         changed
@@ -597,7 +869,47 @@ impl OverlayController {
             s.selected_indices.clear();
             s.primitives.clear();
             s.primitive_times.clear();
+            s.primitive_uids.clear();
+            s.hit_targets.clear();
+            s.hovered_uid = None;
+            s.hovered_close = false;
+            s.selected_uid = None;
+            s.drag_state = None;
             s.revision = s.revision.wrapping_add(1);
+        }
+    }
+
+    /// Temporarily forces the interactive annotation overlay completely click-through
+    /// while remote CUA pointer actions (`move`/`click`/`drag`/`scroll`) are executing.
+    pub fn set_click_through(&self, passthrough: bool) {
+        OVERLAY_FORCE_PASSTHROUGH.store(passthrough, Ordering::Release);
+        let raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
+        if raw != 0 {
+            let hw = raw as win32::HWND;
+            unsafe {
+                let ex = win32::GetWindowLongPtrW(hw, win32::GWL_EXSTYLE);
+                let next = if passthrough {
+                    ex | (win32::WS_EX_TRANSPARENT as isize)
+                } else {
+                    ex & !(win32::WS_EX_TRANSPARENT as isize)
+                };
+                if next != ex {
+                    win32::SetWindowLongPtrW(hw, win32::GWL_EXSTYLE, next);
+                    let _ = win32::SetWindowPos(
+                        hw,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        win32::SWP_NOMOVE
+                            | win32::SWP_NOSIZE
+                            | win32::SWP_NOZORDER
+                            | win32::SWP_NOACTIVATE
+                            | win32::SWP_FRAMECHANGED,
+                    );
+                }
+            }
         }
     }
 
@@ -854,6 +1166,8 @@ impl OverlayController {
                                     let anchor = primitives_centroid(&picked);
                                     s.clipboard = (picked, anchor);
                                     let sel = s.selected_indices.clone();
+                                    let now = Instant::now();
+                                    s.ensure_parallel_vecs(now);
                                     let mut idx = 0usize;
                                     let keep_mask: Vec<bool> = (0..s.primitives.len())
                                         .map(|i| !sel.contains(&i))
@@ -869,8 +1183,16 @@ impl OverlayController {
                                         idx += 1;
                                         keep
                                     });
+                                    idx = 0;
+                                    s.primitive_uids.retain(|_| {
+                                        let keep = keep_mask.get(idx).copied().unwrap_or(true);
+                                        idx += 1;
+                                        keep
+                                    });
                                     s.selected_indices.clear();
                                     s.selection_poly = None;
+                                    s.hovered_uid = None;
+                                    s.selected_uid = None;
                                     s.revision = s.revision.wrapping_add(1);
                                 }
                             }
@@ -924,17 +1246,44 @@ impl OverlayController {
                     let scaled_size = (raw_size * scale_r * 0.64).clamp(15.0, 44.0);
                     if !txt.is_empty() {
                         note_out = Some(txt.clone());
+                        let lx = sx(px);
+                        let ly = sy(py);
+                        let already_has_sample = self
+                            .scene
+                            .lock()
+                            .ok()
+                            .is_some_and(|s| {
+                                id.as_deref().is_some_and(|cid| {
+                                    s.primitives.iter().any(|p| p.id() == Some(cid))
+                                })
+                            });
+                        let sampled_bg = if !already_has_sample
+                            && self.thread_started.load(Ordering::Acquire)
+                        {
+                            let est_w = ((txt.chars().count().max(4) as f32) * scaled_size * 0.72)
+                                .clamp(96.0, 420.0) as i32;
+                            let est_h = (scaled_size * 1.8).clamp(32.0, 96.0) as i32;
+                            win32::sample_screen_region_rgb(
+                                (lx - 8.0) as i32,
+                                (ly - est_h as f32 * 0.5) as i32,
+                                est_w,
+                                est_h,
+                            )
+                        } else {
+                            None
+                        };
                         if let Ok(mut s) = self.scene.lock() {
                             let active_bg = s.label_bg;
                             s.upsert(DrawPrimitive::Label {
                                 id,
-                                x: sx(px),
-                                y: sy(py),
+                                x: lx,
+                                y: ly,
                                 text: txt,
                                 color: col,
                                 size: scaled_size,
                                 emphasized: false,
                                 bg: active_bg,
+                                sampled_bg,
                             });
                         }
                     }
@@ -1166,17 +1515,45 @@ impl OverlayController {
                         .get("emphasized")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let lx = sx(x);
+                    let ly = sy(y);
+                    let clamped_size = size.clamp(15.0, 44.0);
+                    let already_has_sample = self
+                        .scene
+                        .lock()
+                        .ok()
+                        .is_some_and(|s| {
+                            id.as_deref().is_some_and(|cid| {
+                                s.primitives.iter().any(|p| p.id() == Some(cid))
+                            })
+                        });
+                    let sampled_bg = if !already_has_sample
+                        && self.thread_started.load(Ordering::Acquire)
+                    {
+                        let est_w = ((txt.chars().count().max(4) as f32) * clamped_size * 0.72)
+                            .clamp(96.0, 420.0) as i32;
+                        let est_h = (clamped_size * 1.8).clamp(32.0, 96.0) as i32;
+                        win32::sample_screen_region_rgb(
+                            (lx - 8.0) as i32,
+                            (ly - est_h as f32 * 0.5) as i32,
+                            est_w,
+                            est_h,
+                        )
+                    } else {
+                        None
+                    };
                     if let Ok(mut s) = self.scene.lock() {
                         let active_bg = s.label_bg;
                         s.upsert(DrawPrimitive::Label {
                             id,
-                            x: sx(x),
-                            y: sy(y),
+                            x: lx,
+                            y: ly,
                             text: txt,
                             color,
-                            size: size.clamp(15.0, 44.0),
+                            size: clamped_size,
                             emphasized,
                             bg: active_bg,
+                            sampled_bg,
                         });
                     }
                 }
@@ -1295,6 +1672,8 @@ fn split_polyline_outside_eraser(
 
 #[derive(Clone, Debug)]
 struct LabelCardItem<'a> {
+    uid: u64,
+    age_s: f32,
     x: f32,
     y: f32,
     text: &'a str,
@@ -1302,6 +1681,7 @@ struct LabelCardItem<'a> {
     size: f32,
     emphasized: bool,
     bg: Option<(u8, u8, u8, f32)>,
+    sampled_bg: Option<(u8, u8, u8, f32)>,
 }
 
 /// Groups consecutive stacked `Label` primitives into unified Skydive-style multi-line rounded cards.
@@ -1324,6 +1704,226 @@ fn group_labels_into_cards<'a>(labels: &[LabelCardItem<'a>]) -> Vec<Vec<LabelCar
         }
     }
     cards
+}
+
+/// Total duration (seconds) for smooth character-by-character pop-in of a `text1` / `label` reply.
+/// Short replies (~3-14 chars) pop out at ~22 chars/sec (~45ms/char) like native Skydive;
+/// longer replies accelerate smoothly so total reveal stays snappy (<= 1.05s).
+fn label_reveal_duration_s(text: &str) -> f32 {
+    let total = text.chars().count();
+    if total <= 1 {
+        return 0.08;
+    }
+    let rate = if total <= 14 {
+        22.0f32
+    } else {
+        (22.0 + (total - 14) as f32 * 0.95).clamp(22.0, 58.0)
+    };
+    (total as f32 / rate).clamp(0.12, 1.05)
+}
+
+/// Returns the character-by-character revealed UTF-8 slice of `text` at `age_s`.
+fn revealed_text_prefix(text: &str, age_s: f32) -> &str {
+    let total = text.chars().count();
+    if total <= 1 || age_s >= label_reveal_duration_s(text) {
+        return text;
+    }
+    let dur = label_reveal_duration_s(text).max(0.05);
+    let frac = (age_s / dur).clamp(0.0, 1.0);
+    // Ease-out pop rhythm so initial characters appear crisply and finish smoothly
+    let eased = 1.0 - (1.0 - frac).powf(1.22);
+    let count = ((eased * total as f32).floor() as usize + 1).clamp(1, total);
+    if count >= total {
+        return text;
+    }
+    match text.char_indices().nth(count) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveCardStyle {
+    fill_top: (u8, u8, u8, f32),
+    fill_bot: (u8, u8, u8, f32),
+    border: (u8, u8, u8, f32),
+    shadow_alpha: f32,
+    is_light: bool,
+}
+
+#[inline]
+fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * (r as f32 / 255.0)
+        + 0.7152 * (g as f32 / 255.0)
+        + 0.0722 * (b as f32 / 255.0))
+        .clamp(0.0, 1.0)
+}
+
+#[inline]
+fn blend_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let k = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| ((x as f32 * (1.0 - k)) + (y as f32 * k)).round().clamp(0.0, 255.0) as u8;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Resolves an official Skydive-style adaptive frosted backdrop for a label card based on
+/// explicit `bg on [COLOR]` or the sampled desktop pixel color/luminance underneath the label.
+fn resolve_adaptive_label_style(
+    explicit_bg: Option<(u8, u8, u8, f32)>,
+    sampled_bg: Option<(u8, u8, u8, f32)>,
+) -> AdaptiveCardStyle {
+    if let Some((br, bg_g, bb, ba)) = explicit_bg {
+        let is_light = rgb_luma(br, bg_g, bb) > 0.58;
+        let alpha = ba.clamp(0.86, 0.95);
+        let top = (
+            br.saturating_add(4),
+            bg_g.saturating_add(4),
+            bb.saturating_add(4),
+            alpha,
+        );
+        let bot = (
+            br.saturating_sub(4),
+            bg_g.saturating_sub(4),
+            bb.saturating_sub(4),
+            alpha,
+        );
+        let border = if is_light {
+            (0, 0, 0, 0.10)
+        } else {
+            (255, 255, 255, 0.12)
+        };
+        let shadow_alpha = if is_light { 0.17 } else { 0.30 };
+        return AdaptiveCardStyle {
+            fill_top: top,
+            fill_bot: bot,
+            border,
+            shadow_alpha,
+            is_light,
+        };
+    }
+
+    let (sr, sg, sb, luma) = sampled_bg.unwrap_or((30, 34, 42, 0.13));
+    if luma >= 0.55 {
+        // Light desktop / white PDF / light webpage -> sleek porcelain frosted card softly tinted
+        // toward the underlying page hue (warm ivory on cream paper, cool frost on light-blue UI).
+        let base = blend_rgb((252, 252, 254), (sr, sg, sb), 0.16);
+        AdaptiveCardStyle {
+            fill_top: (
+                base.0.saturating_add(2),
+                base.1.saturating_add(2),
+                base.2.saturating_add(2),
+                0.94,
+            ),
+            fill_bot: (
+                base.0.saturating_sub(6),
+                base.1.saturating_sub(6),
+                base.2.saturating_sub(5),
+                0.93,
+            ),
+            border: (15, 20, 30, 0.11),
+            shadow_alpha: 0.17,
+            is_light: true,
+        }
+    } else if luma <= 0.38 {
+        // Dark IDE / terminal / dark desktop -> elevated obsidian glass tinted subtly by ambient hue.
+        let lifted_sample = (
+            sr.saturating_add(22),
+            sg.saturating_add(24),
+            sb.saturating_add(28),
+        );
+        let base = blend_rgb((34, 36, 42), lifted_sample, 0.24);
+        AdaptiveCardStyle {
+            fill_top: (
+                base.0.saturating_add(5),
+                base.1.saturating_add(5),
+                base.2.saturating_add(6),
+                0.92,
+            ),
+            fill_bot: (
+                base.0.saturating_sub(5),
+                base.1.saturating_sub(5),
+                base.2.saturating_sub(4),
+                0.92,
+            ),
+            border: (255, 255, 255, 0.13),
+            shadow_alpha: 0.32,
+            is_light: false,
+        }
+    } else if luma >= 0.47 {
+        // Bright mid-tone / pastel / colorful header -> harmoniously tinted light glass card.
+        let base = blend_rgb((248, 250, 253), (sr, sg, sb), 0.22);
+        AdaptiveCardStyle {
+            fill_top: (base.0, base.1, base.2, 0.94),
+            fill_bot: (
+                base.0.saturating_sub(7),
+                base.1.saturating_sub(7),
+                base.2.saturating_sub(6),
+                0.93,
+            ),
+            border: (15, 20, 30, 0.12),
+            shadow_alpha: 0.19,
+            is_light: true,
+        }
+    } else {
+        // Rich dark mid-tone / saturated banner -> deep harmoniously tinted dark glass card.
+        let base = blend_rgb((28, 31, 38), (sr, sg, sb), 0.28);
+        AdaptiveCardStyle {
+            fill_top: (
+                base.0.saturating_add(4),
+                base.1.saturating_add(4),
+                base.2.saturating_add(5),
+                0.92,
+            ),
+            fill_bot: (
+                base.0.saturating_sub(6),
+                base.1.saturating_sub(6),
+                base.2.saturating_sub(5),
+                0.92,
+            ),
+            border: (255, 255, 255, 0.14),
+            shadow_alpha: 0.30,
+            is_light: false,
+        }
+    }
+}
+
+/// Ensures model text colors (`white`, `cyan`, `yellow`, `black`, etc.) remain crisp & legible
+/// against both light and dark adaptive card backgrounds while preserving semantic hues.
+fn adapt_text_color_for_surface(
+    color: (u8, u8, u8, f32),
+    is_light_card: bool,
+) -> (u8, u8, u8, f32) {
+    let (r, g, b, a) = color;
+    let luma = rgb_luma(r, g, b);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let sat = max_c.saturating_sub(min_c);
+
+    if is_light_card {
+        if sat < 30 && luma > 0.52 {
+            // Model asked for white/light-gray text over a light screen region -> deep charcoal ink
+            return (24, 27, 34, a.max(0.96));
+        }
+        if luma > 0.46 {
+            // Deepen bright accent hues (cyan, yellow, green, orange) so they pop crisply on porcelain
+            let scale = (0.44 / luma).clamp(0.32, 0.85);
+            let dr = (r as f32 * scale).round().clamp(0.0, 215.0) as u8;
+            let dg = (g as f32 * scale).round().clamp(0.0, 185.0) as u8;
+            let db = (b as f32 * scale).round().clamp(0.0, 215.0) as u8;
+            return (dr, dg, db, a.max(0.96));
+        }
+        color
+    } else {
+        if sat < 30 && luma < 0.45 {
+            // Model asked for black/dark-gray text on a dark glass card -> crisp luminous white
+            return (246, 248, 252, a.max(0.96));
+        }
+        if luma < 0.42 {
+            let lifted = blend_rgb((r, g, b), (240, 245, 255), 0.48);
+            return (lifted.0, lifted.1, lifted.2, a.max(0.96));
+        }
+        color
+    }
 }
 
 #[inline]
@@ -1430,9 +2030,183 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: win32::WPARAM,
     lparam: win32::LPARAM,
 ) -> win32::LRESULT {
+    let ctrl = overlay();
     match msg {
-        win32::WM_NCHITTEST => win32::HTTRANSPARENT,
+        win32::WM_NCHITTEST => {
+            if OVERLAY_FORCE_PASSTHROUGH.load(Ordering::Acquire) {
+                return win32::HTTRANSPARENT;
+            }
+            let sx = (lparam & 0xFFFF) as i16 as f32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            if let Ok(s) = ctrl.scene.lock() {
+                if s.drag_state.is_some()
+                    || s.hit_test_point(sx, sy) != OverlayHitResult::None
+                {
+                    return win32::HTCLIENT;
+                }
+            }
+            win32::HTTRANSPARENT
+        }
         win32::WM_MOUSEACTIVATE => win32::MA_NOACTIVATE,
+        win32::WM_SETCURSOR => {
+            let mut pt = win32::POINT::default();
+            win32::GetCursorPos(&mut pt);
+            let cursor = if let Ok(s) = ctrl.scene.lock() {
+                if s.drag_state.is_some() {
+                    win32::IDC_SIZEALL
+                } else {
+                    match s.hit_test_point(pt.x as f32, pt.y as f32) {
+                        OverlayHitResult::Close(_) => win32::IDC_HAND,
+                        OverlayHitResult::Body(_) => win32::IDC_SIZEALL,
+                        OverlayHitResult::None => win32::IDC_ARROW,
+                    }
+                }
+            } else {
+                win32::IDC_ARROW
+            };
+            win32::SetCursor(win32::LoadCursorW(ptr::null_mut(), cursor));
+            1
+        }
+        win32::WM_MOUSEMOVE => {
+            let mut pt = win32::POINT::default();
+            win32::GetCursorPos(&mut pt);
+            if let Ok(mut s) = ctrl.scene.lock() {
+                if !s.tracking_leave {
+                    let mut tme = win32::TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<win32::TRACKMOUSEEVENT>() as u32,
+                        dwFlags: win32::TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    win32::TrackMouseEvent(&mut tme);
+                    s.tracking_leave = true;
+                }
+                if let Some(mut drag) = s.drag_state.take() {
+                    let dx = (pt.x - drag.last_x) as f32;
+                    let dy = (pt.y - drag.last_y) as f32;
+                    drag.last_x = pt.x;
+                    drag.last_y = pt.y;
+                    drag.moved_dist += dx.hypot(dy);
+                    let uids = drag.uids.clone();
+                    s.drag_state = Some(drag);
+                    s.translate_uids(&uids, dx, dy);
+                } else {
+                    let hit = s.hit_test_point(pt.x as f32, pt.y as f32);
+                    let (next_hover, next_close) = match hit {
+                        OverlayHitResult::Close(u) => (Some(u), true),
+                        OverlayHitResult::Body(u) => (Some(u), false),
+                        OverlayHitResult::None => (None, false),
+                    };
+                    if s.hovered_uid != next_hover || s.hovered_close != next_close {
+                        s.hovered_uid = next_hover;
+                        s.hovered_close = next_close;
+                        s.revision = s.revision.wrapping_add(1);
+                    }
+                }
+            }
+            0
+        }
+        win32::WM_MOUSELEAVE => {
+            if let Ok(mut s) = ctrl.scene.lock() {
+                s.tracking_leave = false;
+                if s.drag_state.is_none() && (s.hovered_uid.is_some() || s.hovered_close) {
+                    s.hovered_uid = None;
+                    s.hovered_close = false;
+                    s.revision = s.revision.wrapping_add(1);
+                }
+            }
+            0
+        }
+        win32::WM_LBUTTONDOWN => {
+            let mut pt = win32::POINT::default();
+            win32::GetCursorPos(&mut pt);
+            let mut capture_now = false;
+            if let Ok(mut s) = ctrl.scene.lock() {
+                match s.hit_test_point(pt.x as f32, pt.y as f32) {
+                    OverlayHitResult::Close(uid) => {
+                        let uids = s
+                            .hit_targets
+                            .iter()
+                            .find(|h| h.key_uid == uid)
+                            .map(|h| h.uids.clone())
+                            .unwrap_or_else(|| vec![uid]);
+                        s.remove_uids(&uids);
+                    }
+                    OverlayHitResult::Body(uid) => {
+                        if let Some(target) = s.hit_targets.iter().find(|h| h.key_uid == uid).cloned()
+                        {
+                            s.selected_uid = Some(target.key_uid);
+                            s.hovered_uid = Some(target.key_uid);
+                            s.hovered_close = false;
+                            s.drag_state = Some(OverlayDragState {
+                                key_uid: target.key_uid,
+                                uids: target.uids,
+                                is_label_card: target.is_label_card,
+                                has_explicit_bg: target.has_explicit_bg,
+                                last_x: pt.x,
+                                last_y: pt.y,
+                                moved_dist: 0.0,
+                            });
+                            s.revision = s.revision.wrapping_add(1);
+                            capture_now = true;
+                        }
+                    }
+                    OverlayHitResult::None => {
+                        if s.selected_uid.is_some() {
+                            s.selected_uid = None;
+                            s.revision = s.revision.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            if capture_now {
+                win32::SetCapture(hwnd);
+            }
+            0
+        }
+        win32::WM_LBUTTONUP => {
+            let finished_drag = if let Ok(mut s) = ctrl.scene.lock() {
+                let d = s.drag_state.take();
+                if d.is_some() {
+                    let rect = d.as_ref().and_then(|dd| {
+                        s.hit_targets
+                            .iter()
+                            .find(|h| h.key_uid == dd.key_uid)
+                            .map(|h| h.rect)
+                    });
+                    s.revision = s.revision.wrapping_add(1);
+                    d.map(|dd| (dd, rect))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((drag, maybe_rect)) = finished_drag {
+                win32::ReleaseCapture();
+                // If user dragged an adaptive label card onto a different part of the screen,
+                // sample the desktop strip just outside the card so its backdrop smoothly re-adapts!
+                if drag.is_label_card && !drag.has_explicit_bg && drag.moved_dist > 18.0 {
+                    if let Some((rx, ry, rw, rh)) = maybe_rect {
+                        let sample_y = if ry > 28.0 {
+                            (ry - 18.0) as i32
+                        } else {
+                            (ry + rh + 8.0) as i32
+                        };
+                        let sampled = win32::sample_screen_region_rgb(
+                            rx as i32,
+                            sample_y,
+                            (rw as i32).clamp(48, 420),
+                            14,
+                        );
+                        if let Ok(mut s) = ctrl.scene.lock() {
+                            s.update_label_sampled_bg(&drag.uids, sampled);
+                        }
+                    }
+                }
+            }
+            0
+        }
         _ => win32::DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -1449,7 +2223,7 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: ptr::null_mut(),
-            hCursor: ptr::null_mut(),
+            hCursor: win32::LoadCursorW(ptr::null_mut(), win32::IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: cls.as_ptr(),
@@ -1460,10 +2234,11 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
         let scr_w = win32::GetSystemMetrics(win32::SM_CXSCREEN).max(800);
         let scr_h = win32::GetSystemMetrics(win32::SM_CYSCREEN).max(600);
         let title = win32::wide("OpenDive Annotations");
+        // Omit static `WS_EX_TRANSPARENT` so `WM_NCHITTEST` selectively catches hover/drag/`×`
+        // over rendered annotations while remaining 100% click-through (`HTTRANSPARENT`) everywhere else!
         let hwnd = win32::CreateWindowExW(
             win32::WS_EX_TOPMOST
                 | win32::WS_EX_LAYERED
-                | win32::WS_EX_TRANSPARENT
                 | win32::WS_EX_TOOLWINDOW
                 | win32::WS_EX_NOACTIVATE,
             cls.as_ptr(),
@@ -1495,8 +2270,25 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 win32::DispatchMessageW(&msg);
             }
 
+            // Gently deselect an annotation when the user clicks anywhere else on their desktop.
+            if visible && (win32::GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
+                let mut cur = win32::POINT::default();
+                win32::GetCursorPos(&mut cur);
+                if let Ok(mut s) = ctrl.scene.lock() {
+                    if s.selected_uid.is_some()
+                        && s.drag_state.is_none()
+                        && s.hit_test_point(cur.x as f32, cur.y as f32) == OverlayHitResult::None
+                    {
+                        s.selected_uid = None;
+                        s.revision = s.revision.wrapping_add(1);
+                    }
+                }
+            }
+
             let snapshot = {
                 let mut s = ctrl.scene.lock().unwrap();
+                let now = Instant::now();
+                s.ensure_parallel_vecs(now);
                 s.ripples
                     .retain(|r| r.started.elapsed() < Duration::from_millis(320));
                 if let Some((_, _, ts)) = s.cursor_pos {
@@ -1512,17 +2304,20 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                     s.selection_poly = None;
                     s.revision = s.revision.wrapping_add(1);
                 }
+                let dragging = s.drag_state.is_some();
                 let animating = !s.ripples.is_empty()
                     || s.confirm_ring.is_some()
                     || s.has_active_selection_visual()
                     || s.has_active_primitive_animation();
                 let empty = !s.enabled || s.is_empty();
-                let need_draw = !empty && (animating || s.revision != last_rev);
+                let need_draw = !empty && (animating || dragging || s.revision != last_rev);
                 let in_cap = s.in_capture;
                 let rev = s.revision;
+                let hovered_uid = s.hovered_uid;
+                let hovered_close = s.hovered_close;
+                let selected_uid = s.selected_uid;
                 if need_draw {
-                    let now = Instant::now();
-                    let timed: Vec<(DrawPrimitive, f32)> = s
+                    let timed: Vec<(u64, DrawPrimitive, f32)> = s
                         .primitives
                         .iter()
                         .enumerate()
@@ -1532,7 +2327,8 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                                 .get(i)
                                 .map(|t| now.saturating_duration_since(*t).as_secs_f32())
                                 .unwrap_or(1.0);
-                            (p.clone(), age)
+                            let uid = s.primitive_uids.get(i).copied().unwrap_or((i + 1) as u64);
+                            (uid, p.clone(), age)
                         })
                         .collect();
                     Some((
@@ -1540,6 +2336,10 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         in_cap,
                         rev,
                         animating,
+                        dragging,
+                        hovered_uid,
+                        hovered_close,
+                        selected_uid,
                         timed,
                         s.selection_poly.clone(),
                         if s.has_rotated_cursor() {
@@ -1556,6 +2356,10 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         in_cap,
                         rev,
                         animating,
+                        dragging,
+                        hovered_uid,
+                        hovered_close,
+                        selected_uid,
                         Vec::new(),
                         None,
                         None,
@@ -1565,11 +2369,28 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 }
             };
 
-            let mut frame_animating = false;
-            if let Some((empty, in_cap, rev, animating, timed, sel_poly, rot_cursor, ring, ripples)) =
-                snapshot
+            let mut sleep_ms = 36u64;
+            if let Some((
+                empty,
+                in_cap,
+                rev,
+                animating,
+                dragging,
+                hovered_uid,
+                hovered_close,
+                selected_uid,
+                timed,
+                sel_poly,
+                rot_cursor,
+                ring,
+                ripples,
+            )) = snapshot
             {
-                frame_animating = animating;
+                if dragging {
+                    sleep_ms = 10;
+                } else if animating || hovered_uid.is_some() {
+                    sleep_ms = 16;
+                }
                 if in_cap != last_affinity {
                     last_affinity = in_cap;
                     let aff = if in_cap {
@@ -1601,16 +2422,20 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         d2d = D2dSurface::new(scr_w, scr_h).ok();
                     }
                     if let Some(ref mut surf) = d2d {
-                        if render_overlay_scene_d2d(
+                        if let Ok(new_targets) = render_overlay_scene_d2d(
                             surf,
                             &timed,
+                            hovered_uid,
+                            hovered_close,
+                            selected_uid,
                             sel_poly.as_ref(),
                             rot_cursor,
                             ring.as_ref(),
                             &ripples,
-                        )
-                        .is_ok()
-                        {
+                        ) {
+                            if let Ok(mut s) = ctrl.scene.lock() {
+                                s.hit_targets = new_targets;
+                            }
                             if !visible {
                                 win32::ShowWindow(hwnd, win32::SW_SHOWNOACTIVATE);
                                 visible = true;
@@ -1621,25 +2446,30 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                     last_rev = rev;
                 }
             }
-            std::thread::sleep(Duration::from_millis(if frame_animating { 16 } else { 40 }));
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_overlay_scene_d2d(
     d2d: &mut D2dSurface,
-    timed: &[(DrawPrimitive, f32)],
+    timed: &[(u64, DrawPrimitive, f32)],
+    hovered_uid: Option<u64>,
+    hovered_close: bool,
+    selected_uid: Option<u64>,
     sel_poly: Option<&(Vec<(f32, f32)>, Instant)>,
     rot_cursor: Option<(f32, f32, f32)>,
     ring: Option<&ConfirmTargetRing>,
     ripples: &[ClickRipple],
-) -> Result<(), String> {
+) -> Result<Vec<HitTarget>, String> {
     let w = d2d.width() as f32;
     let h = d2d.height() as f32;
+    let mut hit_targets: Vec<HitTarget> = Vec::new();
     d2d.begin_draw()?;
 
     // Pass 1: Background highlighters, frosted platters, and vector highlight shapes
-    for (p, age_s) in timed {
+    for (uid, p, age_s) in timed {
         if matches!(
             p,
             DrawPrimitive::BgPolyline { .. }
@@ -1649,20 +2479,25 @@ fn render_overlay_scene_d2d(
                 | DrawPrimitive::Arc { .. }
         ) {
             render_non_label_primitive_d2d(d2d, p, *age_s);
+            if let Some(target) = build_non_label_hit_target(*uid, p, w, h) {
+                hit_targets.push(target);
+            }
         }
     }
 
     // Pass 2: Foreground freehand pen..pen7 smooth Catmull-Rom Bezier strokes
-    for (p, age_s) in timed {
+    for (uid, p, age_s) in timed {
         if matches!(p, DrawPrimitive::Polyline { .. }) {
             render_non_label_primitive_d2d(d2d, p, *age_s);
+            if let Some(target) = build_non_label_hit_target(*uid, p, w, h) {
+                hit_targets.push(target);
+            }
         }
     }
 
-    // Pass 3: Official `RasterInkLabelWindows` grouped labels (left-anchored, authentic `bg on/off`)
+    // Pass 3: Official `RasterInkLabelWindows` grouped labels (left-anchored, adaptive backdrop, per-char reveal)
     let mut labels: Vec<LabelCardItem<'_>> = Vec::new();
-    let mut label_ages: Vec<f32> = Vec::new();
-    for (p, age_s) in timed {
+    for (uid, p, age_s) in timed {
         if let DrawPrimitive::Label {
             x,
             y,
@@ -1671,10 +2506,13 @@ fn render_overlay_scene_d2d(
             size,
             emphasized,
             bg,
+            sampled_bg,
             ..
         } = p
         {
             labels.push(LabelCardItem {
+                uid: *uid,
+                age_s: *age_s,
                 x: *x,
                 y: *y,
                 text: text.as_str(),
@@ -1682,18 +2520,28 @@ fn render_overlay_scene_d2d(
                 size: *size,
                 emphasized: *emphasized,
                 bg: *bg,
+                sampled_bg: *sampled_bg,
             });
-            label_ages.push(*age_s);
         }
     }
-    let mut cursor_idx = 0usize;
     for card in group_labels_into_cards(&labels) {
-        let card_age = label_ages
-            .get(cursor_idx)
-            .copied()
-            .unwrap_or(1.0);
-        cursor_idx += card.len();
-        render_label_card_d2d(d2d, w, h, &card, card_age);
+        if let Some(target) = render_label_card_d2d(d2d, w, h, &card) {
+            hit_targets.push(target);
+        }
+    }
+
+    // Pass 3.5: Interactive hover / selection ring + official `20×20` circular `×` close badge
+    for target in &hit_targets {
+        let is_selected = selected_uid == Some(target.key_uid);
+        let is_hovered = hovered_uid == Some(target.key_uid);
+        if is_selected || is_hovered {
+            render_annotation_interaction_chrome(
+                d2d,
+                target,
+                is_selected,
+                is_hovered && hovered_close,
+            );
+        }
     }
 
     // Pass 4: Selection lasso outline (smooth Direct2D stroke fading gently over 1.6s)
@@ -1809,7 +2657,131 @@ fn render_overlay_scene_d2d(
         }
     }
 
-    d2d.end_draw()
+    d2d.end_draw()?;
+    Ok(hit_targets)
+}
+
+fn build_non_label_hit_target(
+    uid: u64,
+    prim: &DrawPrimitive,
+    screen_w: f32,
+    screen_h: f32,
+) -> Option<HitTarget> {
+    let (x0, y0, x1, y1) = prim.bounds();
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let pad = match prim {
+        DrawPrimitive::Platter { .. } | DrawPrimitive::Rect { .. } => 4.0,
+        _ => 10.0,
+    };
+    let rx = (x0 - pad).clamp(4.0, (screen_w - 28.0).max(4.0));
+    let ry = (y0 - pad).clamp(4.0, (screen_h - 28.0).max(4.0));
+    let rw = ((x1 - x0) + pad * 2.0).max(28.0);
+    let rh = ((y1 - y0) + pad * 2.0).max(28.0);
+    let close_r = 10.5f32;
+    let close_cx = (rx + rw - 2.0).clamp(close_r + 4.0, (screen_w - close_r - 4.0).max(close_r + 4.0));
+    let close_cy = (ry + 2.0).clamp(close_r + 4.0, (screen_h - close_r - 4.0).max(close_r + 4.0));
+    let is_light_chrome = match prim {
+        DrawPrimitive::Platter { tint, .. } => rgb_luma(tint.0, tint.1, tint.2) > 0.60,
+        _ => false,
+    };
+    Some(HitTarget {
+        key_uid: uid,
+        uids: vec![uid],
+        rect: (rx, ry, rw, rh),
+        close_cx,
+        close_cy,
+        close_r,
+        is_light_chrome,
+        is_label_card: false,
+        has_explicit_bg: false,
+    })
+}
+
+fn render_annotation_interaction_chrome(
+    d2d: &D2dSurface,
+    target: &HitTarget,
+    is_selected: bool,
+    close_hovered: bool,
+) {
+    let (rx, ry, rw, rh) = target.rect;
+    let radius = (if target.is_label_card { 13.0f32 } else { 10.0f32 }).min(rh * 0.45);
+    if is_selected {
+        d2d.draw_rounded_rect(
+            rx - 2.5,
+            ry - 2.5,
+            rw + 5.0,
+            rh + 5.0,
+            radius + 2.0,
+            ColorF::rgba(146, 199, 249, 0.20),
+            4.5,
+        );
+        d2d.draw_rounded_rect(
+            rx - 1.5,
+            ry - 1.5,
+            rw + 3.0,
+            rh + 3.0,
+            radius + 1.0,
+            ColorF::rgba(146, 199, 249, 0.92),
+            1.7,
+        );
+    } else {
+        let hover_stroke = if target.is_light_chrome {
+            ColorF::rgba(28, 100, 210, 0.48)
+        } else {
+            ColorF::rgba(146, 199, 249, 0.56)
+        };
+        d2d.draw_rounded_rect(
+            rx - 1.5,
+            ry - 1.5,
+            rw + 3.0,
+            rh + 3.0,
+            radius + 1.0,
+            hover_stroke,
+            1.3,
+        );
+    }
+
+    // Official Skydive-style circular `×` close button at top-right corner
+    let cx = target.close_cx;
+    let cy = target.close_cy;
+    let cr = target.close_r;
+    d2d.draw_soft_shadow_rounded_rect(
+        cx - cr,
+        cy - cr,
+        cr * 2.0,
+        cr * 2.0,
+        cr,
+        2.0,
+        5.5,
+        (0, 0, 0),
+        0.28,
+    );
+    let (bg_col, border_col, x_col) = if close_hovered {
+        (
+            ColorF::rgba(229, 72, 88, 0.96),
+            ColorF::rgba(255, 255, 255, 0.28),
+            ColorF::rgba(255, 255, 255, 1.0),
+        )
+    } else if target.is_light_chrome {
+        (
+            ColorF::rgba(255, 255, 255, 0.97),
+            ColorF::rgba(15, 20, 30, 0.16),
+            ColorF::rgba(36, 40, 48, 0.92),
+        )
+    } else {
+        (
+            ColorF::rgba(48, 50, 56, 0.96),
+            ColorF::rgba(255, 255, 255, 0.22),
+            ColorF::rgba(246, 248, 252, 0.95),
+        )
+    };
+    d2d.fill_circle(cx, cy, cr, bg_col);
+    d2d.draw_circle(cx, cy, cr - 0.5, border_col, 1.0);
+    let xr = 3.6;
+    d2d.draw_line(cx - xr, cy - xr, cx + xr, cy + xr, x_col, 1.55);
+    d2d.draw_line(cx + xr, cy - xr, cx - xr, cy + xr, x_col, 1.55);
 }
 
 fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s: f32) {
@@ -2020,148 +2992,145 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
 
 /// Official `RasterInkLabelWindows` card renderer:
 /// - Left-anchored at `(first.x, first.y)` matching official Skydive & model `eraser` sweeps
-/// - When `bg off`: pure crisp DirectWrite typography with subtle legibility shadow (NO unwanted box!)
-/// - When `bg on [COLOR]`: sleek tight-padded flat-matte neutral pill (`#1C1C1E` / `#FCFCFC`), zero neon border!
+/// - Adaptive frosted backdrop tinted harmoniously to the underlying screen region's color/luminance
+///   with automatic text contrast adaptation (crisp dark ink on light screen regions, luminous ink on dark)
+/// - Character-by-character pop-in reveal for short and long replies (`revealed_text_prefix`)
+/// - Returns its exact `HitTarget` for hover, drag, select, and `×` dismissal.
 fn render_label_card_d2d(
     d2d: &D2dSurface,
     screen_w: f32,
     screen_h: f32,
     card: &[LabelCardItem<'_>],
-    age_s: f32,
-) {
-    let Some(first) = card.first() else {
-        return;
-    };
-    let (enter_a, _enter_s) = spring_entrance(age_s);
+) -> Option<HitTarget> {
+    let first = card.first()?;
+    let (enter_a, _enter_s) = spring_entrance(first.age_s);
     let size = first.size;
     let weight = if first.emphasized { 600u32 } else { 500u32 };
     let max_text_w = (screen_w * 0.42).clamp(280.0, (screen_w - 64.0).max(280.0));
-    let has_bg = first.bg.is_some();
-    let pad_x = if has_bg { (size * 0.54).clamp(11.0, 18.0) } else { 0.0 };
-    let pad_y = if has_bg { (size * 0.34).clamp(6.0, 12.0) } else { 0.0 };
+    let pad_x = (size * 0.56).clamp(12.0, 18.0);
+    let pad_y = (size * 0.36).clamp(7.0, 12.0);
     let line_gap = (size * 0.22).clamp(4.0, 10.0);
 
-    let mut measured: Vec<(&LabelCardItem<'_>, f32, f32, bool)> = Vec::with_capacity(card.len());
-    let mut content_w = 24.0f32;
+    let style = resolve_adaptive_label_style(first.bg, first.sampled_bg);
+
+    // Measure both full text (for stable right-edge clamping) and currently revealed prefix
+    // (so the frosted pill grows smoothly rightward as each character pops out!).
+    let mut measured: Vec<(&LabelCardItem<'_>, &str, f32, f32, bool)> =
+        Vec::with_capacity(card.len());
+    let mut full_content_w = 24.0f32;
+    let mut visible_content_w = 20.0f32;
     let mut total_text_h = 0.0f32;
 
     for (idx, item) in card.iter().enumerate() {
-        let single = d2d.measure_text(item.text, size, weight, max_text_w * 2.0, size * 2.0, false);
-        let (lw, lh, wrapped) = if single.width > max_text_w {
-            let wm = d2d.measure_text(item.text, size, weight, max_text_w, screen_h * 0.4, true);
-            (
-                wm.width.clamp(24.0, max_text_w),
-                wm.height.max(size * 1.3),
-                true,
-            )
+        let vis_text = revealed_text_prefix(item.text, item.age_s);
+        let full_single =
+            d2d.measure_text(item.text, size, weight, max_text_w * 2.0, size * 2.0, false);
+        let (full_w, wrapped) = if full_single.width > max_text_w {
+            (max_text_w, true)
         } else {
-            (single.width.max(18.0), single.height.max(size * 1.25), false)
+            (full_single.width.max(18.0), false)
         };
-        content_w = content_w.max(lw);
+        full_content_w = full_content_w.max(full_w);
+
+        let vis_m = if wrapped {
+            let wm = d2d.measure_text(vis_text, size, weight, max_text_w, screen_h * 0.4, true);
+            (wm.width.clamp(18.0, max_text_w), wm.height.max(size * 1.28))
+        } else {
+            let sm = d2d.measure_text(vis_text, size, weight, max_text_w * 2.0, size * 2.0, false);
+            (sm.width.max(16.0), sm.height.max(size * 1.25))
+        };
+        visible_content_w = visible_content_w.max(vis_m.0);
         if idx > 0 {
             total_text_h += line_gap;
         }
-        total_text_h += lh;
-        measured.push((item, lw, lh, wrapped));
+        total_text_h += vis_m.1;
+        measured.push((item, vis_text, vis_m.0, vis_m.1, wrapped));
     }
 
-    let bw = content_w + pad_x * 2.0;
+    let full_bw = full_content_w + pad_x * 2.0;
+    let bw = visible_content_w + pad_x * 2.0;
     let bh = total_text_h + pad_y * 2.0;
-    // Left-anchored at `first.x` (matches official `text1 X,Y:TEXT` and `eraser` sweeps), clamped to viewport
-    let bx = (first.x - pad_x).clamp(20.0, (screen_w - bw - 20.0).max(20.0));
+    // Clamp using `full_bw` so left edge NEVER jumps leftward near the right edge while typing!
+    let bx = (first.x - pad_x).clamp(20.0, (screen_w - full_bw - 20.0).max(20.0));
+    let lift_y = (1.0 - enter_a) * 3.5;
     let by = if card.len() == 1 {
-        (first.y - bh * 0.5).clamp(20.0, (screen_h - bh - 20.0).max(20.0))
+        (first.y - bh * 0.5).clamp(20.0, (screen_h - bh - 20.0).max(20.0)) + lift_y
     } else {
-        (first.y - pad_y - size * 0.55).clamp(20.0, (screen_h - bh - 20.0).max(20.0))
+        (first.y - pad_y - size * 0.55).clamp(20.0, (screen_h - bh - 20.0).max(20.0)) + lift_y
     };
 
-    if let Some((br, bg_g, bb, ba)) = first.bg {
-        let radius = (size * 0.42).clamp(8.0, 14.0).min(bh * 0.45);
-        let bg_luma = 0.2126 * (br as f32 / 255.0)
-            + 0.7152 * (bg_g as f32 / 255.0)
-            + 0.0722 * (bb as f32 / 255.0);
-        let is_light_bg = bg_luma > 0.60;
-        // Soft neutral elevation shadow + clean flat-matte pill (`ComposerMaterial` aesthetic)
-        d2d.draw_soft_shadow_rounded_rect(
-            bx,
-            by,
-            bw,
-            bh,
-            radius,
-            3.0,
-            9.0,
-            (0, 0, 0),
-            if is_light_bg { 0.16 } else { 0.28 } * enter_a,
-        );
-        d2d.fill_rounded_rect(
-            bx,
-            by,
-            bw,
-            bh,
-            radius,
-            ColorF::rgba(br, bg_g, bb, ba.clamp(0.84, 0.94) * enter_a),
-        );
-        d2d.draw_rounded_rect(
-            bx + 0.5,
-            by + 0.5,
-            bw - 1.0,
-            bh - 1.0,
-            (radius - 0.5).max(0.0),
-            if is_light_bg {
-                ColorF::rgba(0, 0, 0, 0.08 * enter_a)
-            } else {
-                ColorF::rgba(255, 255, 255, 0.09 * enter_a)
+    let radius = (size * 0.44).clamp(9.0, 14.0).min(bh * 0.46);
+    d2d.draw_soft_shadow_rounded_rect(
+        bx,
+        by,
+        bw,
+        bh,
+        radius,
+        3.0,
+        9.5,
+        (0, 0, 0),
+        style.shadow_alpha * enter_a,
+    );
+    d2d.fill_rounded_rect_linear_gradient(
+        bx,
+        by,
+        bw,
+        bh,
+        radius,
+        Point2F { x: 0.0, y: by },
+        Point2F { x: 0.0, y: by + bh },
+        &[
+            GradientStop {
+                position: 0.0,
+                color: ColorF::rgba(
+                    style.fill_top.0,
+                    style.fill_top.1,
+                    style.fill_top.2,
+                    style.fill_top.3 * enter_a,
+                ),
             },
-            1.0,
-        );
-    }
+            GradientStop {
+                position: 1.0,
+                color: ColorF::rgba(
+                    style.fill_bot.0,
+                    style.fill_bot.1,
+                    style.fill_bot.2,
+                    style.fill_bot.3 * enter_a,
+                ),
+            },
+        ],
+    );
+    d2d.draw_rounded_rect(
+        bx + 0.5,
+        by + 0.5,
+        bw - 1.0,
+        bh - 1.0,
+        (radius - 0.5).max(0.0),
+        ColorF::rgba(
+            style.border.0,
+            style.border.1,
+            style.border.2,
+            style.border.3 * enter_a,
+        ),
+        1.0,
+    );
 
     let mut cur_y = by + pad_y;
-    for (item, _lw, lh, wrapped) in measured {
+    for (item, vis_text, _lw, lh, wrapped) in measured {
         let tx = bx + pad_x;
-        let tw = content_w + 4.0;
+        let tw = visible_content_w + 6.0;
         let th = lh + 4.0;
-        if !has_bg {
-            // Soft radial legibility halo + gentle vertical shadow when floating directly over desktop (`bg off`)
-            let text_luma = 0.2126 * (item.color.0 as f32 / 255.0)
-                + 0.7152 * (item.color.1 as f32 / 255.0)
-                + 0.0722 * (item.color.2 as f32 / 255.0);
-            let (sh_rgb, soft_a, drop_a) = if text_luma < 0.28 {
-                ((255, 255, 255), 0.42, 0.72)
-            } else {
-                ((12, 14, 18), 0.34, 0.68)
-            };
-            for &(ox, oy, a) in &[
-                (-0.8f32, 0.0f32, soft_a),
-                (0.8, 0.0, soft_a),
-                (0.0, -0.8, soft_a),
-                (0.0, 1.5, drop_a),
-            ] {
-                d2d.draw_text(
-                    item.text,
-                    tx + ox,
-                    cur_y + oy,
-                    tw,
-                    th,
-                    size,
-                    weight,
-                    ColorF::rgba(sh_rgb.0, sh_rgb.1, sh_rgb.2, a * enter_a),
-                    TextAlign::Leading,
-                    ParagraphAlign::Near,
-                    wrapped,
-                    false,
-                );
-            }
-        }
+        let txt_col = adapt_text_color_for_surface(item.color, style.is_light);
+        let line_alpha = spring_entrance(item.age_s).0;
         d2d.draw_text(
-            item.text,
+            vis_text,
             tx,
             cur_y,
             tw,
             th,
             size,
             weight,
-            ColorF::rgba(item.color.0, item.color.1, item.color.2, item.color.3 * enter_a),
+            ColorF::rgba(txt_col.0, txt_col.1, txt_col.2, txt_col.3 * line_alpha),
             TextAlign::Leading,
             ParagraphAlign::Near,
             wrapped,
@@ -2169,16 +3138,38 @@ fn render_label_card_d2d(
         );
         cur_y += lh + line_gap;
     }
+
+    let close_r = 10.5f32;
+    let close_cx = (bx + bw - 2.0).clamp(close_r + 4.0, (screen_w - close_r - 4.0).max(close_r + 4.0));
+    let close_cy = (by + 2.0).clamp(close_r + 4.0, (screen_h - close_r - 4.0).max(close_r + 4.0));
+    Some(HitTarget {
+        key_uid: first.uid,
+        uids: card.iter().map(|c| c.uid).collect(),
+        rect: (bx, by, bw, bh),
+        close_cx,
+        close_cy,
+        close_r,
+        is_light_chrome: style.is_light,
+        is_label_card: true,
+        has_explicit_bg: first.bg.is_some(),
+    })
 }
 
-/// Renders a standalone 1280×720 showcase PNG of all official Skydive annotation primitives
-/// (`bg on/off` `text1`, smooth Catmull-Rom `pen` strokes, `bg` highlighter, `box`, `platter`,
-/// rotated `CUACursor`, and `ClickPausePill` confirm reticle) for visual inspection.
+/// Renders a standalone 1280×720 showcase PNG of all official Skydive annotation primitives:
+/// adaptive screen-content label backdrops (light/dark/tinted), interactive selected & hovered `×`
+/// dismiss chrome, smooth Catmull-Rom `pen` strokes, `bg` highlighter, `box`, `platter`,
+/// rotated `CUACursor`, and `ClickPausePill` confirm reticle for visual inspection.
 pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
     let w = 1280i32;
     let h = 720i32;
     let mut surf = D2dSurface::new(w, h)?;
     let ctrl = OverlayController::new();
+    let is_light_bg = theme == "light";
+    let sim_sample = if is_light_bg {
+        Some((244, 246, 250, 0.96))
+    } else {
+        Some((28, 34, 46, 0.13))
+    };
 
     // 1. Background soft highlighter + frosted platter
     ctrl.apply_command_to_scene(
@@ -2201,7 +3192,7 @@ pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
         &json!({"type":"platter","x1":84,"y1":245,"x2":510,"y2":370,"tint":"#2C2C2EE6","radius":16}),
         Some("p_1"), w, h, 0, 0, w, h,
     );
-    // 2. Highlight box + smooth Catmull-Rom pen circle & underline
+    // 2. Highlight box + smooth Catmull-Rom pen circle
     ctrl.apply_command_to_scene(
         &json!({"type":"box","x1":660,"y1":115,"x2":1080,"y2":245,"color":"blue","width":3.0,"radius":12.0}),
         Some("b_1"), w, h, 0, 0, w, h,
@@ -2210,26 +3201,18 @@ pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
         &json!({"type":"computer.ink","tool":"pen","color":"orange","size":5.0,"points":["710,335","760,310","840,308","915,328","925,365","875,392","775,395","712,370","710,335"]}),
         Some("pen_1"), w, h, 0, 0, w, h,
     );
-    // 3. `bg on black` sleek multi-line `text1` card (left-anchored)
+    // 3. Adaptive multi-line `text1` card (no explicit `bg on`, adapts to sampled screen color + selected `×` chrome!)
     ctrl.apply_command_to_scene(
-        &json!({"type":"computer.ink","tool":"bg","gesture":"on","color":"black","points":[]}),
-        None, w, h, 0, 0, w, h,
-    );
-    ctrl.apply_command_to_scene(
-        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["110,515"],"text":"你好，我在听。正在检查 task.md 的内容"}),
+        &json!({"type":"computer.ink","tool":"text1","color":"cyan","size":22.0,"points":["110,505"],"text":"自适应背景卡片 · 跟随屏幕颜色切换浅/深磨砂"}),
         Some("t_1"), w, h, 0, 0, w, h,
     );
     ctrl.apply_command_to_scene(
-        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["110,547"],"text":"已完成重命名，下一步需要我继续整理吗？"}),
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["110,539"],"text":"支持逐字跳出、点击选中、自由拖动，以及右上角 × 单独关闭"}),
         Some("t_2"), w, h, 0, 0, w, h,
     );
+    // 4. Short single-line adaptive reply (shows hover `×` chrome)
     ctrl.apply_command_to_scene(
-        &json!({"type":"computer.ink","tool":"bg","gesture":"off","points":[]}),
-        None, w, h, 0, 0, w, h,
-    );
-    // 4. `bg off` pure floating text1 (NO dark box!)
-    ctrl.apply_command_to_scene(
-        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["115,174"],"text":"无底框浮动标注 (bg off · DirectWrite 抗锯齿)"}),
+        &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["115,174"],"text":"你好！已根据当前区域颜色自动适配背景"}),
         Some("t_3"), w, h, 0, 0, w, h,
     );
     ctrl.apply_command_to_scene(
@@ -2237,15 +3220,39 @@ pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
         Some("t_4"), w, h, 0, 0, w, h,
     );
 
-    let timed: Vec<(DrawPrimitive, f32)> = ctrl
-        .scene
-        .lock()
-        .unwrap()
-        .primitives
-        .iter()
-        .cloned()
-        .map(|p| (p, 1.0))
-        .collect();
+    let (timed, sel_uid, hov_uid) = {
+        let mut s = ctrl.scene.lock().unwrap();
+        let now = Instant::now();
+        s.ensure_parallel_vecs(now);
+        for p in &mut s.primitives {
+            if let DrawPrimitive::Label { sampled_bg, id, .. } = p {
+                if id.as_deref() == Some("t_4") {
+                    *sampled_bg = Some((36, 38, 44, 0.14));
+                } else {
+                    *sampled_bg = sim_sample;
+                }
+            }
+        }
+        let sel = s
+            .primitives
+            .iter()
+            .zip(s.primitive_uids.iter())
+            .find(|(p, _)| p.id() == Some("t_1"))
+            .map(|(_, &u)| u);
+        let hov = s
+            .primitives
+            .iter()
+            .zip(s.primitive_uids.iter())
+            .find(|(p, _)| p.id() == Some("b_1"))
+            .map(|(_, &u)| u);
+        let t: Vec<(u64, DrawPrimitive, f32)> = s
+            .primitives
+            .iter()
+            .zip(s.primitive_uids.iter())
+            .map(|(p, &u)| (u, p.clone(), 2.0))
+            .collect();
+        (t, sel, hov)
+    };
     let ring = ConfirmTargetRing {
         screen_x: 870.0,
         screen_y: 525.0,
@@ -2254,15 +3261,18 @@ pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
         duration_ms: 3000,
         critical: false,
     };
-    render_overlay_scene_d2d(
+    let _ = render_overlay_scene_d2d(
         &mut surf,
         &timed,
+        hov_uid,
+        true,
+        sel_uid,
         None,
         Some((995.0, 355.0, 15.0)),
         Some(&ring),
         &[],
     )?;
-    let bg = if theme == "light" {
+    let bg = if is_light_bg {
         (242, 244, 248)
     } else {
         (28, 32, 38)
@@ -2500,6 +3510,8 @@ mod tests {
     fn consecutive_labels_group_into_single_card() {
         let items = vec![
             LabelCardItem {
+                uid: 1,
+                age_s: 1.0,
                 x: 490.0,
                 y: 575.0,
                 text: "第一行",
@@ -2507,8 +3519,11 @@ mod tests {
                 size: 24.0,
                 emphasized: false,
                 bg: Some((18, 22, 28, 0.90)),
+                sampled_bg: None,
             },
             LabelCardItem {
+                uid: 2,
+                age_s: 1.0,
                 x: 490.0,
                 y: 605.0,
                 text: "第二行",
@@ -2516,8 +3531,11 @@ mod tests {
                 size: 24.0,
                 emphasized: false,
                 bg: Some((18, 22, 28, 0.90)),
+                sampled_bg: None,
             },
             LabelCardItem {
+                uid: 3,
+                age_s: 1.0,
                 x: 900.0,
                 y: 120.0,
                 text: "远处单独标签",
@@ -2525,11 +3543,99 @@ mod tests {
                 size: 24.0,
                 emphasized: false,
                 bg: Some((18, 22, 28, 0.90)),
+                sampled_bg: None,
             },
         ];
         let cards = group_labels_into_cards(&items);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].len(), 2);
         assert_eq!(cards[1].len(), 1);
+    }
+
+    #[test]
+    fn short_reply_reveals_character_by_character() {
+        let msg = "请说第四点";
+        let p0 = revealed_text_prefix(msg, 0.0);
+        let p1 = revealed_text_prefix(msg, 0.06);
+        let p2 = revealed_text_prefix(msg, 0.14);
+        let pf = revealed_text_prefix(msg, 1.0);
+        assert_eq!(p0, "请");
+        assert!(p1.chars().count() >= 2 && p1.chars().count() < msg.chars().count());
+        assert!(p2.chars().count() >= p1.chars().count());
+        assert_eq!(pf, msg);
+    }
+
+    #[test]
+    fn adaptive_backdrop_switches_for_light_and_dark_screen_content() {
+        let light_style = resolve_adaptive_label_style(None, Some((248, 246, 240, 0.96)));
+        assert!(light_style.is_light);
+        let white_on_light = adapt_text_color_for_surface((255, 255, 255, 0.96), light_style.is_light);
+        assert!(rgb_luma(white_on_light.0, white_on_light.1, white_on_light.2) < 0.20);
+        let cyan_on_light = adapt_text_color_for_surface((56, 189, 248, 0.96), light_style.is_light);
+        assert!(rgb_luma(cyan_on_light.0, cyan_on_light.1, cyan_on_light.2) < 0.50);
+
+        let dark_style = resolve_adaptive_label_style(None, Some((24, 28, 38, 0.11)));
+        assert!(!dark_style.is_light);
+        let black_on_dark = adapt_text_color_for_surface((15, 15, 15, 0.96), dark_style.is_light);
+        assert!(rgb_luma(black_on_dark.0, black_on_dark.1, black_on_dark.2) > 0.85);
+    }
+
+    #[test]
+    fn interactive_annotation_drag_and_close_button_work() {
+        let ctrl = OverlayController::new();
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["200,200"],"text":"第一行"}),
+            Some("l1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["200,232"],"text":"第二行"}),
+            Some("l2"), 1280, 720, 0, 0, 1280, 720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"box","x1":600,"y1":100,"x2":800,"y2":220,"color":"blue","width":3.0}),
+            Some("b1"), 1280, 720, 0, 0, 1280, 720,
+        );
+
+        let mut surf = D2dSurface::new(1280, 720).expect("d2d");
+        let timed: Vec<(u64, DrawPrimitive, f32)> = {
+            let mut s = ctrl.scene.lock().unwrap();
+            let now = Instant::now();
+            s.ensure_parallel_vecs(now);
+            s.primitives
+                .iter()
+                .zip(s.primitive_uids.iter())
+                .map(|(p, &u)| (u, p.clone(), 2.0))
+                .collect()
+        };
+        let targets = render_overlay_scene_d2d(&mut surf, &timed, None, false, None, None, None, None, &[])
+            .expect("render");
+        assert_eq!(targets.len(), 2); // 1 box + 1 merged 2-line label card
+        let card_target = targets.iter().find(|t| t.is_label_card).unwrap().clone();
+        assert_eq!(card_target.uids.len(), 2);
+
+        {
+            let mut s = ctrl.scene.lock().unwrap();
+            s.hit_targets = targets;
+            // Hit body of card -> returns card key_uid
+            let hit_body = s.hit_test_point(card_target.rect.0 + 24.0, card_target.rect.1 + 16.0);
+            assert_eq!(hit_body, OverlayHitResult::Body(card_target.key_uid));
+            // Hover card -> close button becomes hit-testable!
+            s.hovered_uid = Some(card_target.key_uid);
+            let hit_close = s.hit_test_point(card_target.close_cx, card_target.close_cy);
+            assert_eq!(hit_close, OverlayHitResult::Close(card_target.key_uid));
+            // Drag translates BOTH lines of the card together
+            assert!(s.translate_uids(&card_target.uids, 80.0, -40.0));
+            match (&s.primitives[0], &s.primitives[1]) {
+                (DrawPrimitive::Label { x: x1, y: y1, .. }, DrawPrimitive::Label { x: x2, y: y2, .. }) => {
+                    assert!((*x1 - 280.0).abs() < 0.1 && (*y1 - 160.0).abs() < 0.1);
+                    assert!((*x2 - 280.0).abs() < 0.1 && (*y2 - 192.0).abs() < 0.1);
+                }
+                _ => panic!("expected 2 labels"),
+            }
+            // Clicking `×` removes BOTH lines of the card while preserving the blue box!
+            assert!(s.remove_uids(&card_target.uids));
+            assert_eq!(s.primitives.len(), 1);
+            assert!(matches!(s.primitives[0], DrawPrimitive::Rect { .. }));
+        }
     }
 }
