@@ -77,6 +77,12 @@ pub struct SessionConfig {
     pub interactive: bool,
     /// Enable official Skydive native Client-Side Task Memory protocol (`history` + `state_snapshot`).
     pub task_memory_enabled: bool,
+    /// Bidirectionally share official Skydive's `primary.sqlite3` (v4) when bound account matches.
+    pub share_official_skydive_db: bool,
+    /// Optional explicit path to official Skydive `primary.sqlite3`.
+    pub official_skydive_db_path: Option<String>,
+    /// Account `namespace_for_auth` bound to the shared official Skydive DB.
+    pub official_skydive_account_key: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -104,6 +110,9 @@ impl Default for SessionConfig {
             audio_file: None,
             interactive: false,
             task_memory_enabled: true,
+            share_official_skydive_db: false,
+            official_skydive_db_path: None,
+            official_skydive_account_key: None,
         }
     }
 }
@@ -273,7 +282,49 @@ fn prepare_official_offer(
     }
     let mem_dir = data_dir.join("task_memory");
     let mem_key = task_memory::namespace_for_auth(codex_auth);
-    match TaskMemorySession::open(&mem_dir, &mem_key) {
+
+    let open_res = if cfg.share_official_skydive_db {
+        let bound_matches = cfg
+            .official_skydive_account_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|bound| bound == mem_key);
+        if !bound_matches {
+            logx::info(
+                "MEM",
+                "Current account differs from bound official Skydive DB account; using isolated OpenDive SQLite WAL",
+            );
+            TaskMemorySession::open(&mem_dir, &mem_key)
+        } else if let Some(official_path) =
+            task_memory::resolve_official_skydive_db(cfg.official_skydive_db_path.as_deref())
+        {
+            let backup_dir = mem_dir.join("official_backups");
+            match TaskMemorySession::open_official_v4(&official_path, &backup_dir) {
+                Ok(mem) => Ok(mem),
+                Err(e) => {
+                    logx::warn(
+                        "MEM",
+                        &format!(
+                            "Shared official Skydive DB unavailable ({}); falling back to isolated OpenDive SQLite WAL",
+                            e
+                        ),
+                    );
+                    TaskMemorySession::open(&mem_dir, &mem_key)
+                }
+            }
+        } else {
+            logx::warn(
+                "MEM",
+                "No official Skydive primary.sqlite3 detected; using isolated OpenDive SQLite WAL",
+            );
+            TaskMemorySession::open(&mem_dir, &mem_key)
+        }
+    } else {
+        TaskMemorySession::open(&mem_dir, &mem_key)
+    };
+
+    match open_res {
         Ok(mut mem) => {
             let mut candidate_session = payload["session"].clone();
             match mem.extend_offer(&mut candidate_session) {
@@ -282,11 +333,17 @@ fn prepare_official_offer(
                     logx::info(
                         "MEM",
                         &format!(
-                            "Attached native task memory (rev={}, resume={}, tasks={}, items={})",
+                            "Attached {} task memory (rev={}, resume={}, tasks={}, items={}, db={})",
+                            if mem.is_official_shared() {
+                                "SHARED official Skydive"
+                            } else {
+                                "native SQLite WAL"
+                            },
                             mem.revision(),
                             mem.is_resuming(),
                             mem.task_count(),
                             mem.item_count(),
+                            mem.db_path().display(),
                         ),
                     );
                     (payload, Some(mem))
@@ -389,9 +446,23 @@ fn test_prepare_official_offer_respects_task_memory_toggle() {
         "v=0\r\n",
     );
     assert!(mem_on.is_some());
+    assert!(!mem_on.as_ref().unwrap().is_official_shared());
     assert!(payload_on["session"].get("history").is_some());
     assert!(payload_on["session"].get("state_snapshot").is_some());
     drop(mem_on);
+
+    // Account-binding guard: a mismatched account must NEVER attach to another account's shared DB
+    let mut cfg_mismatch = SessionConfig::default();
+    cfg_mismatch.share_official_skydive_db = true;
+    cfg_mismatch.official_skydive_account_key = Some("different_account_key_hash".to_string());
+    let (_, mem_mm) = prepare_official_offer(&auth, &dir, &cfg_mismatch, None, "v=0\r\n");
+    assert!(mem_mm.is_some());
+    assert!(
+        !mem_mm.as_ref().unwrap().is_official_shared(),
+        "mismatched account must fall back to isolated OpenDive SQLite"
+    );
+    drop(mem_mm);
+
     let _ = std::fs::remove_dir_all(dir);
 }
 

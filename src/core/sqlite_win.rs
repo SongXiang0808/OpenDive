@@ -401,6 +401,15 @@ impl<'a> SqliteStmt<'a> {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    pub fn col_opt_text(&self, col: i32) -> Option<String> {
+        let ty = unsafe { (self.conn.api.column_type)(self.raw, col) };
+        if ty == SQLITE_NULL {
+            None
+        } else {
+            Some(self.col_text(col))
+        }
+    }
+
     pub fn col_blob(&self, col: i32) -> Vec<u8> {
         let len = unsafe { (self.conn.api.column_bytes)(self.raw, col) };
         if len <= 0 {
@@ -411,6 +420,15 @@ impl<'a> SqliteStmt<'a> {
             return Vec::new();
         }
         unsafe { std::slice::from_raw_parts(ptr, len as usize).to_vec() }
+    }
+
+    pub fn col_opt_blob(&self, col: i32) -> Option<Vec<u8>> {
+        let ty = unsafe { (self.conn.api.column_type)(self.raw, col) };
+        if ty == SQLITE_NULL {
+            None
+        } else {
+            Some(self.col_blob(col))
+        }
     }
 }
 

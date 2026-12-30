@@ -409,6 +409,9 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         audio_file: args.audio_file,
         interactive: false,
         task_memory_enabled: settings.task_memory_enabled,
+        share_official_skydive_db: settings.share_official_skydive_db,
+        official_skydive_db_path: settings.official_skydive_db_path,
+        official_skydive_account_key: settings.official_skydive_account_key,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

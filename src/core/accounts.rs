@@ -64,6 +64,15 @@ pub struct AppSettings {
     pub annotations_in_capture: bool,
     /// Enable official Skydive native Client-Side Task Memory protocol (Beta)
     pub task_memory_enabled: bool,
+    /// Bidirectionally share official Skydive's `primary.sqlite3` (v4) for the bound account
+    #[serde(default)]
+    pub share_official_skydive_db: bool,
+    /// Optional explicit path to official Skydive `primary.sqlite3` (`None` = auto-detect)
+    #[serde(default)]
+    pub official_skydive_db_path: Option<String>,
+    /// SHA-256 `namespace_for_auth` bound to the shared official Skydive DB (prevents multi-account mixups)
+    #[serde(default)]
+    pub official_skydive_account_key: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -94,6 +103,9 @@ impl Default for AppSettings {
             show_annotations: true,
             annotations_in_capture: true,
             task_memory_enabled: true,
+            share_official_skydive_db: false,
+            official_skydive_db_path: None,
+            official_skydive_account_key: None,
         }
     }
 }

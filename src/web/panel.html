@@ -780,14 +780,16 @@
 
       <div class="card">
         <h2>
-          <span>官方原生任务记忆协议 (Task Memory Beta)</span>
+          <span>官方原生任务记忆协议 (Task Memory)</span>
           <div class="row" style="margin:0">
+            <button type="button" id="btn-tm-share-official" class="sm">双向共用原生库：关</button>
             <button type="button" id="btn-tm-toggle" class="sm">切换开关</button>
-            <button type="button" id="btn-tm-reset" class="sm danger">重置原生任务归档（保留 memory.md）</button>
+            <button type="button" id="btn-tm-reset" class="sm danger">重置 OpenDive 归档（保留原生与 memory.md）</button>
           </div>
         </h2>
-        <p class="card-desc">用于跨会话同步官方任务列表与历史记录。若云端 Beta 任务记忆出现卡死无响应，可单独关闭此协议或重置膨胀归档；本地 <code>memory.md</code> 与 <code>preferences.md</code> 仍会自动注入。</p>
+        <p class="card-desc">支持与原生 Skydive <b>双向共用同一份 <code>primary.sqlite3</code>（v4）</b>：首次写入前自动备份，严格校验账号与版本；请勿与原生 Skydive 同时开启会话，切回原生前若遇状态提示重启原生客户端即可。</p>
         <div id="tm-summary" class="code-strip">加载中…</div>
+        <div id="tm-official-summary" class="code-strip" style="margin-top:8px">检测原生 Skydive 数据库中…</div>
       </div>
 
       <div class="card">
@@ -867,7 +869,8 @@
           <label class="check-row"><input id="set-cua-cursor" type="checkbox" checked> 显示远程点击波纹与 CUA 光标视觉反馈</label>
           <label class="check-row"><input id="set-show-ann" type="checkbox" checked> 启用全屏 DrawingScene / RasterInk 视觉标注叠加层</label>
           <label class="check-row"><input id="set-ann-capture" type="checkbox" checked> 允许标注叠加层进入推流画面（对齐官方 <code>WDA_NONE</code> 自检机制）</label>
-          <label class="check-row"><input id="set-task-memory" type="checkbox" checked> 启用官方原生任务记忆协议（<code>Task Memory Beta</code>；关闭后仍保留本地 <code>memory.md</code> / <code>preferences.md</code> 注入，可规避云端任务记忆卡死）</label>
+          <label class="check-row"><input id="set-task-memory" type="checkbox" checked> 启用官方原生任务记忆协议（<code>Task Memory</code>；关闭后仍保留本地 <code>memory.md</code> / <code>preferences.md</code> 注入）</label>
+          <label class="check-row"><input id="set-share-official-db" type="checkbox"> 双向共用原生 Skydive 任务库（<code>~/.codex/skydive/tasks/.../primary.sqlite3</code>，自动绑定当前主账号并首次自动备份）</label>
           <div class="row"><button type="button" class="primary btn-save-all">保存全部配置</button></div>
         </div>
 
@@ -1009,6 +1012,7 @@
     let currentVfsPath = null;
     let currentSettings = {};
     let lastTaskMemorySummary = null;
+    let lastOfficialSkydiveDbs = [];
     let fbRating = 'good';
     let pendingModalAction = null;
     let toastTimer = null;
@@ -1223,20 +1227,46 @@
     });
     function renderTaskMemory(tm, enabled) {
       const box = $('tm-summary');
+      const offBox = $('tm-official-summary');
       const btn = $('btn-tm-toggle');
+      const shareBtn = $('btn-tm-share-official');
       const on = enabled !== false;
+      const sharing = !!currentSettings.share_official_skydive_db;
       if (btn) btn.textContent = on ? '当前：已开启（点击关闭）' : '当前：已关闭（点击开启）';
-      if (!box) return;
-      const s = tm || {};
-      const kb = ((s.total_bytes || 0) / 1024).toFixed(1);
-      const status = on ? '已开启（下次重连/新会话生效）' : '已关闭（仅注入本地 memory.md / preferences.md）';
-      if (!s.archive_count) {
-        box.textContent = `状态：${status} · 本地暂无原生任务归档`;
-        return;
+      if (shareBtn) shareBtn.textContent = sharing ? '双向共用原生库：已开启（点击关闭）' : '双向共用原生库：已关闭（点击开启）';
+      if (box) {
+        const s = tm || {};
+        const kb = ((s.total_bytes || 0) / 1024).toFixed(1);
+        const status = on ? '已开启（下次重连/新会话生效）' : '已关闭（仅注入本地 memory.md / preferences.md）';
+        if (!s.archive_count) {
+          box.textContent = `OpenDive 独立库：${status} · 暂无本地归档`;
+        } else {
+          const engine = s.storage_engine ? ` · ${s.storage_engine}` : '';
+          box.textContent = `OpenDive 独立库：${status} · rev=${s.max_revision || 0} · ${s.total_tasks || 0} 个任务（${s.pending_tasks || 0} 个进行中/排队）· ${s.total_items || 0} 条记录 · ${kb} KB${engine}`;
+        }
       }
-      const engine = s.storage_engine ? ` · ${s.storage_engine}` : '';
-      box.textContent = `状态：${status} · rev=${s.max_revision || 0} · ${s.total_tasks || 0} 个任务（${s.pending_tasks || 0} 个进行中/排队）· ${s.total_items || 0} 条记录 · ${kb} KB${engine}`;
+      if (offBox) {
+        const dbs = lastOfficialSkydiveDbs || [];
+        if (!dbs.length) {
+          offBox.textContent = '原生 Skydive 数据库：未检测到 ~/.codex/skydive/tasks/.../primary.sqlite3 (v4)';
+        } else {
+          const top = dbs[0];
+          const mb = ((top.total_bytes || 0) / (1024 * 1024)).toFixed(1);
+          const stateStr = top.active_session_in_progress
+            ? '⚠️ 原生会话进行中（连接将自动避让）'
+            : (top.pending_queue_count > 0
+              ? `⚠️ 原生有 ${top.pending_queue_count} 条 pending 队列`
+              : (top.writer_alive ? '后台常驻空闲（可接管）' : '空闲可共用'));
+          const modeTag = sharing ? '✅ 已启用双向共用' : '未启用共用';
+          offBox.textContent = `原生 Skydive 库（${modeTag}）：rev=${top.revision} · ${top.tasks} 个任务（${top.pending_tasks} 进行中）· ${top.items} 条历史 · ${mb} MB · ${stateStr}`;
+        }
+      }
     }
+
+    $('btn-tm-share-official').addEventListener('click', async () => {
+      $('set-share-official-db').checked = !currentSettings.share_official_skydive_db;
+      await saveSettings();
+    });
 
     $('btn-tm-toggle').addEventListener('click', async () => {
       $('set-task-memory').checked = !(currentSettings.task_memory_enabled !== false);
@@ -1382,6 +1412,7 @@
       $('set-show-ann').checked = s.show_annotations !== false;
       $('set-ann-capture').checked = s.annotations_in_capture !== false;
       $('set-task-memory').checked = s.task_memory_enabled !== false;
+      $('set-share-official-db').checked = !!s.share_official_skydive_db;
       const spMap = { high_risk: '高危弹窗审核', strict: '严格全量审核', server_only: '仅服务端确认' };
       $('kpi-safety').textContent = spMap[s.safety_policy] || s.safety_policy;
     }
@@ -1412,10 +1443,12 @@
         show_annotations: $('set-show-ann').checked,
         annotations_in_capture: $('set-ann-capture').checked,
         task_memory_enabled: $('set-task-memory').checked,
+        share_official_skydive_db: $('set-share-official-db').checked,
         panel_port: currentSettings.panel_port || 17891,
       };
       try {
         const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
+        if (res.official_skydive_dbs) lastOfficialSkydiveDbs = res.official_skydive_dbs;
         applySettingsToForm(res.settings);
         renderTaskMemory(lastTaskMemorySummary, res.settings.task_memory_enabled);
         showToast('✓ 配置已保存并实时同步至悬浮窗');
@@ -1565,6 +1598,7 @@
         renderAccounts(d.accounts);
         renderVfs(d.vfs_files, d.tasks);
         lastTaskMemorySummary = d.task_memory || null;
+        lastOfficialSkydiveDbs = d.official_skydive_dbs || [];
         renderTaskMemory(lastTaskMemorySummary, d.settings?.task_memory_enabled);
         renderCanvasesAndAnn(d.canvases, d.annotations);
         renderFeedbackAndSessions(d.recent_sessions, d.feedback);

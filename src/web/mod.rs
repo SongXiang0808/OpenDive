@@ -409,6 +409,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         ("GET", "/api/overview") => {
             let task_memory_dir = state.store.lock().unwrap().data_dir().join("task_memory");
             let task_memory = crate::core::task_memory::inspect_all(&task_memory_dir);
+            let official_skydive_dbs = crate::core::task_memory::discover_official_skydive_dbs();
             let payload = {
                 let store = state.store.lock().unwrap();
                 let live = state.live.lock().unwrap().clone();
@@ -425,6 +426,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                     "vfs_files": vfs.list_files(None),
                     "tasks": vfs.list_tasks(),
                     "task_memory": task_memory,
+                    "official_skydive_dbs": official_skydive_dbs,
                     "working_title": vfs.working_title(),
                     "recent_sessions": vfs.recent_sessions(),
                     "feedback": vfs.list_feedback(),
@@ -713,10 +715,39 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             .await;
         }
         ("POST", "/api/settings") => match serde_json::from_slice::<AppSettings>(&req.body) {
-            Ok(next) => {
-                let res = state.store.lock().unwrap().update_settings(next);
+            Ok(mut next) => {
+                let res = {
+                    let mut store = state.store.lock().unwrap();
+                    if next.share_official_skydive_db
+                        && next
+                            .official_skydive_account_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none()
+                    {
+                        if let Some(acct) = store.select_candidates().into_iter().next() {
+                            next.official_skydive_account_key = Some(
+                                crate::core::task_memory::namespace_for_auth(&acct.to_codex_auth()),
+                            );
+                        }
+                    }
+                    store.update_settings(next)
+                };
                 match res {
-                    Ok(saved) => write_json(&mut stream, 200, &json!({ "settings": saved })).await,
+                    Ok(saved) => {
+                        let official_skydive_dbs =
+                            crate::core::task_memory::discover_official_skydive_dbs();
+                        write_json(
+                            &mut stream,
+                            200,
+                            &json!({
+                                "settings": saved,
+                                "official_skydive_dbs": official_skydive_dbs,
+                            }),
+                        )
+                        .await
+                    }
                     Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
                 }
             }

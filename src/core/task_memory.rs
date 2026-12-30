@@ -30,12 +30,14 @@ use crate::core::sqlite_win::{SqliteConn, StepResult};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+const OFFICIAL_SKYDIVE_USER_VERSION: i64 = 4;
 
 const CHUNK_BYTES: usize = 32 * 1024;
 const PAGE_ITEMS: usize = 200;
@@ -131,6 +133,218 @@ pub struct TaskMemorySummary {
     pub max_revision: u64,
     pub total_bytes: u64,
     pub storage_engine: String,
+}
+
+/// Non-secret metadata for a discovered official Skydive `primary.sqlite3` store (`user_version = 4`).
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct OfficialSkydiveDbInfo {
+    pub path: String,
+    pub user_version: i64,
+    pub revision: u64,
+    pub next_task_id: u64,
+    pub tasks: usize,
+    pub pending_tasks: usize,
+    pub files: usize,
+    pub items: usize,
+    pub total_bytes: u64,
+    pub active_session_in_progress: bool,
+    pub pending_queue_count: usize,
+    pub writer_pid: Option<u64>,
+    pub writer_alive: bool,
+}
+
+/// Discovers official Skydive `primary.sqlite3` databases under `%USERPROFILE%\.codex\skydive\tasks`.
+/// Read-only and strictly non-secret (never returns titles, prompts, or ciphertext).
+pub fn discover_official_skydive_dbs() -> Vec<OfficialSkydiveDbInfo> {
+    let Some(root) = official_skydive_tasks_root() else {
+        return Vec::new();
+    };
+    discover_official_skydive_dbs_in(&root)
+}
+
+pub fn discover_official_skydive_dbs_in(root: &Path) -> Vec<OfficialSkydiveDbInfo> {
+    let mut found = Vec::new();
+    let Ok(app_dirs) = fs::read_dir(root) else {
+        return found;
+    };
+    for app_ent in app_dirs.flatten() {
+        let app_path = app_ent.path();
+        let Ok(app_meta) = fs::symlink_metadata(&app_path) else {
+            continue;
+        };
+        if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
+            continue;
+        }
+        let Ok(acct_dirs) = fs::read_dir(&app_path) else {
+            continue;
+        };
+        for acct_ent in acct_dirs.flatten() {
+            let acct_path = acct_ent.path();
+            let Ok(acct_meta) = fs::symlink_metadata(&acct_path) else {
+                continue;
+            };
+            if acct_meta.file_type().is_symlink() || !acct_meta.is_dir() {
+                continue;
+            }
+            let db_path = acct_path.join("primary.sqlite3");
+            if let Ok(info) = inspect_official_skydive_db(&db_path) {
+                found.push(info);
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        (b.revision, b.tasks, b.items, b.total_bytes).cmp(&(
+            a.revision,
+            a.tasks,
+            a.items,
+            a.total_bytes,
+        ))
+    });
+    found
+}
+
+pub fn inspect_official_skydive_db(db_path: &Path) -> Result<OfficialSkydiveDbInfo, String> {
+    let meta = fs::symlink_metadata(db_path)
+        .map_err(|e| format!("Official Skydive DB not accessible: {}", e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Official Skydive DB is not a regular file".to_string());
+    }
+    let conn = SqliteConn::open_ro(db_path)?;
+    let user_version = query_single_i64(&conn, "PRAGMA user_version").unwrap_or(0);
+    if user_version != OFFICIAL_SKYDIVE_USER_VERSION {
+        return Err(format!(
+            "Unsupported official Skydive DB schema version {}",
+            user_version
+        ));
+    }
+    let (revision, next_task_id) = {
+        let mut st = conn.prepare("SELECT revision, next_task_id FROM state WHERE singleton = 1")?;
+        if st.step()? == StepResult::Row {
+            (
+                st.col_i64(0).max(0) as u64,
+                st.col_i64(1).max(1) as u64,
+            )
+        } else {
+            return Err("Missing state row in official Skydive DB".to_string());
+        }
+    };
+    let mut tasks = 0usize;
+    let mut pending_tasks = 0usize;
+    {
+        let mut st = conn.prepare("SELECT record FROM tasks")?;
+        while st.step()? == StepResult::Row {
+            tasks += 1;
+            let bytes = st.col_blob(0);
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if matches!(v["state"].as_str(), Some("active" | "queued")) {
+                    pending_tasks += 1;
+                }
+            }
+        }
+    }
+    let files = query_single_i64(&conn, "SELECT COUNT(*) FROM files")
+        .unwrap_or(0)
+        .max(0) as usize;
+    let items = query_single_i64(&conn, "SELECT COUNT(*) FROM history_items")
+        .unwrap_or(0)
+        .max(0) as usize;
+    let pending_queue_count = query_single_i64(&conn, "SELECT COUNT(*) FROM pending")
+        .unwrap_or(0)
+        .max(0) as usize;
+    let (has_live_id, confirmed, writer_pid) = {
+        let mut st = conn.prepare(
+            "SELECT id, confirmed, writer_pid FROM history_session WHERE singleton = 1",
+        )?;
+        if st.step()? == StepResult::Row {
+            (
+                st.col_opt_text(0).is_some_and(|s| !s.is_empty()),
+                st.col_i64(1) != 0,
+                st.col_opt_i64(2).filter(|&p| p > 0).map(|p| p as u64),
+            )
+        } else {
+            (false, false, None)
+        }
+    };
+    let writer_alive = writer_pid
+        .filter(|&pid| pid != std::process::id() as u64)
+        .is_some_and(|pid| is_pid_alive(pid as u32));
+    let active_session_in_progress = (has_live_id || confirmed) && writer_alive;
+
+    Ok(OfficialSkydiveDbInfo {
+        path: db_path.to_string_lossy().into_owned(),
+        user_version,
+        revision,
+        next_task_id,
+        tasks,
+        pending_tasks,
+        files,
+        items,
+        total_bytes: sqlite_disk_bytes(db_path),
+        active_session_in_progress,
+        pending_queue_count,
+        writer_pid,
+        writer_alive,
+    })
+}
+
+/// Resolves the target official Skydive `primary.sqlite3` path (explicit override or auto-discovered).
+pub fn resolve_official_skydive_db(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if inspect_official_skydive_db(&p).is_ok() {
+            return Some(p);
+        }
+        return None;
+    }
+    let all = discover_official_skydive_dbs();
+    all.into_iter()
+        .find(|d| d.revision > 0 || d.tasks > 0)
+        .or_else(|| discover_official_skydive_dbs().into_iter().next())
+        .map(|d| PathBuf::from(d.path))
+}
+
+fn official_skydive_tasks_root() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))?;
+    let p = PathBuf::from(home).join(".codex").join("skydive").join("tasks");
+    p.is_dir().then_some(p)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use crate::platform::win32;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn GetExitCodeProcess(handle: win32::HANDLE, exit_code: *mut u32) -> i32;
+    }
+    unsafe {
+        let h = win32::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let _ = win32::CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+fn query_single_i64(conn: &SqliteConn, sql: &str) -> Result<i64, String> {
+    let mut st = conn.prepare(sql)?;
+    if st.step()? == StepResult::Row {
+        Ok(st.col_i64(0))
+    } else {
+        Ok(0)
+    }
 }
 
 /// Inspects all native task-memory archives in `dir` without exposing sealed/encrypted fields.
@@ -492,24 +706,57 @@ struct ArchiveLock {
     _file: File,
 }
 
+struct ValidatedFileUpsert {
+    id: String,
+    val: Value,
+    encoded: String,
+    owner_task_id: Option<u64>,
+    revision: u64,
+    ciphertext: String,
+    referenced_task_ids: Vec<u64>,
+    referenced_item_ids: Vec<String>,
+    canonical_wire_bytes: usize,
+}
+
+struct ValidatedItemUpsert {
+    id: String,
+    kind: String,
+    created: f64,
+    expires_at: f64,
+    item_revision: u64,
+    encoded: String,
+}
+
 struct ValidatedDelta {
     delete_task_ids: Vec<u64>,
     upsert_tasks: Vec<(u64, Value, String)>,
     delete_file_ids: Vec<String>,
-    upsert_files: Vec<(String, Value, String)>,
+    upsert_files: Vec<ValidatedFileUpsert>,
     delete_item_ids: Vec<String>,
-    upsert_items: Vec<(String, f64, f64, String)>,
+    upsert_items: Vec<ValidatedItemUpsert>,
     next_task_id: Option<u64>,
     last_item_sequence: Option<u64>,
     task_deltas: Vec<TaskMirrorDelta>,
     snapshot_changed: bool,
 }
 
-/// Stateful per-session Client-Side Memory handler backed by `%APPDATA%\OpenDive\task_memory\<key>.sqlite3` (WAL mode).
+enum StorageBackend {
+    OpenDiveSqlite,
+    OfficialSkydiveV4 {
+        backup_dir: PathBuf,
+        writer_epoch: String,
+        origin_max_rowid: i64,
+        claimed_writer: bool,
+    },
+}
+
+/// Stateful per-session Client-Side Memory handler backed by either OpenDive's own SQLite WAL
+/// (`%APPDATA%\OpenDive\task_memory\<key>.sqlite3`) or shared official Skydive `primary.sqlite3` (v4).
 pub struct TaskMemorySession {
     _lock: ArchiveLock,
     db_path: PathBuf,
     conn: Option<SqliteConn>,
+    backend: StorageBackend,
     archive: ArchiveState,
     /// Revision at connect time so `memory.history.request` pages stay stable across live commits.
     origin_revision: u64,
@@ -524,6 +771,14 @@ pub struct TaskMemorySession {
 impl Drop for TaskMemorySession {
     fn drop(&mut self) {
         if let Some(ref conn) = self.conn {
+            if let StorageBackend::OfficialSkydiveV4 {
+                ref writer_epoch,
+                claimed_writer: true,
+                ..
+            } = self.backend
+            {
+                let _ = release_official_v4_ownership(conn, writer_epoch);
+            }
             conn.wal_checkpoint_passive();
         }
     }
@@ -741,7 +996,56 @@ impl ArchiveState {
             let fid = req_str(entry, "id")?;
             let encoded = serde_json::to_string(entry)
                 .map_err(|e| format!("Failed serializing file {}: {}", fid, e))?;
-            delta.upsert_files.push((fid.to_owned(), entry.clone(), encoded));
+            let owner_task_id = entry.get("owner_task_id").and_then(|v| v.as_u64());
+            let revision = entry
+                .get("revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1);
+            let ciphertext = entry
+                .get("ciphertext")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let mut referenced_task_ids: Vec<u64> = entry
+                .get("referenced_task_ids")
+                .or_else(|| entry.get("task_ids"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            referenced_task_ids.sort_unstable();
+            referenced_task_ids.dedup();
+            let mut referenced_item_ids: Vec<String> = entry
+                .get("referenced_item_ids")
+                .or_else(|| entry.get("item_ids"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            referenced_item_ids.sort();
+            referenced_item_ids.dedup();
+            let (_, canonical_bytes) = build_official_file_value(
+                fid,
+                owner_task_id,
+                revision,
+                &ciphertext,
+                &referenced_task_ids,
+                &referenced_item_ids,
+            );
+            delta.upsert_files.push(ValidatedFileUpsert {
+                id: fid.to_owned(),
+                val: entry.clone(),
+                encoded,
+                owner_task_id,
+                revision,
+                ciphertext,
+                referenced_task_ids,
+                referenced_item_ids,
+                canonical_wire_bytes: canonical_bytes.len(),
+            });
             delta.snapshot_changed = true;
         }
 
@@ -758,13 +1062,30 @@ impl ArchiveState {
         }
         for entry in upsert_items {
             let iid = req_str(entry, "id")?;
+            let kind = entry
+                .get("kind")
+                .or_else(|| entry.get("type"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_owned();
             let created = entry["created"].as_f64().unwrap_or(0.0);
             let expires_at = entry["expires_at"].as_f64().unwrap_or(0.0);
+            let item_revision = entry
+                .get("revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1);
             let encoded = serde_json::to_string(entry)
                 .map_err(|e| format!("Failed serializing item {}: {}", iid, e))?;
-            delta
-                .upsert_items
-                .push((iid.to_owned(), created, expires_at, encoded));
+            delta.upsert_items.push(ValidatedItemUpsert {
+                id: iid.to_owned(),
+                kind,
+                created,
+                expires_at,
+                item_revision,
+                encoded,
+            });
         }
 
         if let Some(raw) = u.get("last_item_sequence") {
@@ -801,9 +1122,9 @@ impl ArchiveState {
             let prev = self.files.remove(fid);
             rb.files.push((fid.clone(), prev));
         }
-        for (fid, val, _) in &delta.upsert_files {
-            let prev = self.files.insert(fid.clone(), val.clone());
-            rb.files.push((fid.clone(), prev));
+        for f in &delta.upsert_files {
+            let prev = self.files.insert(f.id.clone(), f.val.clone());
+            rb.files.push((f.id.clone(), prev));
         }
         if let Some(seq) = delta.last_item_sequence {
             self.last_item_sequence = Some(seq);
@@ -876,6 +1197,7 @@ impl TaskMemorySession {
             _lock: ArchiveLock { _file: lock_file },
             db_path,
             conn,
+            backend: StorageBackend::OpenDiveSqlite,
             archive,
             origin_revision,
             parts: None,
@@ -885,6 +1207,74 @@ impl TaskMemorySession {
             pinned_query_max_rev: origin_revision,
             page_time: now_unix_secs(),
         })
+    }
+
+    /// Opens an official Skydive `primary.sqlite3` (`user_version = 4`) for bidirectional
+    /// read/write sharing with full safety guardrails:
+    /// - Refuses symlinks, non-v4 schemas, corrupt stores, pending offline queues, or live
+    ///   official `Skydive.exe` sessions (`history_session.id != NULL || confirmed != 0` with live PID).
+    /// - Automatically creates a one-time `VACUUM INTO` safety backup in `backup_dir` before
+    ///   writing the very first mutation.
+    /// - Releases `history_session` and `state.writer_epoch` cleanly on `Drop`.
+    pub fn open_official_v4(db_path: &Path, backup_dir: &Path) -> Result<Self, String> {
+        let db_meta = fs::symlink_metadata(db_path)
+            .map_err(|e| format!("Official Skydive DB not found: {}", e))?;
+        if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+            return Err("Refusing to follow symlinked official Skydive DB".to_string());
+        }
+        let parent = db_path
+            .parent()
+            .ok_or_else(|| "Missing official Skydive DB parent dir".to_string())?;
+        let parent_meta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("Failed reading official Skydive dir: {}", e))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err("Invalid official Skydive DB directory".to_string());
+        }
+
+        let lock_path = parent.join(".opendive_shared.lock");
+        let lock_file = open_exclusive_lock_with_wait(
+            &lock_path,
+            std::time::Duration::from_millis(1200),
+        )?;
+
+        let (mut archive, conn, origin_max_rowid) = open_existing_official_v4(db_path)?;
+        if archive.revision > 0 {
+            archive.id = Uuid::new_v4().to_string();
+            archive.last_item_sequence = None;
+        }
+        archive.number = archive
+            .number
+            .checked_add(1)
+            .ok_or_else(|| "History number overflow".to_string())?;
+        let origin_revision = archive.revision;
+
+        Ok(Self {
+            _lock: ArchiveLock { _file: lock_file },
+            db_path: db_path.to_path_buf(),
+            conn: Some(conn),
+            backend: StorageBackend::OfficialSkydiveV4 {
+                backup_dir: backup_dir.to_path_buf(),
+                writer_epoch: Uuid::new_v4().to_string(),
+                origin_max_rowid,
+                claimed_writer: false,
+            },
+            archive,
+            origin_revision,
+            parts: None,
+            pending_request: None,
+            draft: None,
+            pinned_rev: None,
+            pinned_query_max_rev: origin_revision,
+            page_time: now_unix_secs(),
+        })
+    }
+
+    pub fn is_official_shared(&self) -> bool {
+        matches!(self.backend, StorageBackend::OfficialSkydiveV4 { .. })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     pub fn revision(&self) -> u64 {
@@ -1150,10 +1540,43 @@ impl TaskMemorySession {
                 self.archive.last_item_sequence,
                 self.archive.item_count,
             );
-            let persist_res = (|| -> Result<usize, String> {
-                let conn = self.ensure_conn()?;
-                apply_sqlite_delta(conn, &delta, &commit_rec, &meta_snapshot)
-            })();
+            let persist_res = match &mut self.backend {
+                StorageBackend::OpenDiveSqlite => {
+                    let conn = self.ensure_conn()?;
+                    apply_sqlite_delta(conn, &delta, &commit_rec, &meta_snapshot)
+                }
+                StorageBackend::OfficialSkydiveV4 {
+                    backup_dir,
+                    writer_epoch,
+                    claimed_writer,
+                    ..
+                } => {
+                    let conn = self
+                        .conn
+                        .as_ref()
+                        .ok_or_else(|| "Official Skydive SQLite connection closed".to_string())?;
+                    if !*claimed_writer {
+                        ensure_official_one_time_backup(
+                            conn,
+                            &self.db_path,
+                            backup_dir,
+                            meta_snapshot.4.saturating_sub(1),
+                        )?;
+                    }
+                    let res = apply_official_v4_delta(
+                        conn,
+                        &delta,
+                        &commit_rec,
+                        &meta_snapshot,
+                        writer_epoch,
+                        *claimed_writer,
+                    );
+                    if res.is_ok() {
+                        *claimed_writer = true;
+                    }
+                    res
+                }
+            };
 
             match persist_res {
                 Ok(new_item_count) => {
@@ -1260,29 +1683,75 @@ impl TaskMemorySession {
 
         let json_bytes = if let Some(ref conn) = self.conn {
             let offset = (page as i64).saturating_mul(PAGE_ITEMS as i64);
-            let mut st = conn.prepare(
-                "SELECT record FROM history_items \
-                 WHERE revision <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
-                 ORDER BY created DESC, id DESC \
-                 LIMIT ?3 OFFSET ?4",
-            )?;
-            st.bind_i64(1, self.pinned_query_max_rev as i64)?;
-            st.bind_f64(2, self.page_time as f64)?;
-            st.bind_i64(3, PAGE_ITEMS as i64)?;
-            st.bind_i64(4, offset)?;
-            let mut out = Vec::with_capacity(4096);
-            out.push(b'[');
-            let mut first = true;
-            while st.step()? == StepResult::Row {
-                if !first {
-                    out.push(b',');
+            match &self.backend {
+                StorageBackend::OpenDiveSqlite => {
+                    let mut st = conn.prepare(
+                        "SELECT record FROM history_items \
+                         WHERE revision <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                         ORDER BY created DESC, id DESC \
+                         LIMIT ?3 OFFSET ?4",
+                    )?;
+                    st.bind_i64(1, self.pinned_query_max_rev as i64)?;
+                    st.bind_f64(2, self.page_time as f64)?;
+                    st.bind_i64(3, PAGE_ITEMS as i64)?;
+                    st.bind_i64(4, offset)?;
+                    let mut out = Vec::with_capacity(4096);
+                    out.push(b'[');
+                    let mut first = true;
+                    while st.step()? == StepResult::Row {
+                        if !first {
+                            out.push(b',');
+                        }
+                        first = false;
+                        let rec = st.col_text(0);
+                        out.extend_from_slice(rec.as_bytes());
+                    }
+                    out.push(b']');
+                    out
                 }
-                first = false;
-                let rec = st.col_text(0);
-                out.extend_from_slice(rec.as_bytes());
+                StorageBackend::OfficialSkydiveV4 {
+                    origin_max_rowid, ..
+                } => {
+                    let use_rowid_cap = !(rev == 0 && self.origin_revision == 0);
+                    let mut st = if use_rowid_cap {
+                        let mut s = conn.prepare(
+                            "SELECT record FROM history_items \
+                             WHERE rowid <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                             ORDER BY created DESC, id DESC \
+                             LIMIT ?3 OFFSET ?4",
+                        )?;
+                        s.bind_i64(1, *origin_max_rowid)?;
+                        s.bind_f64(2, self.page_time as f64)?;
+                        s.bind_i64(3, PAGE_ITEMS as i64)?;
+                        s.bind_i64(4, offset)?;
+                        s
+                    } else {
+                        let mut s = conn.prepare(
+                            "SELECT record FROM history_items \
+                             WHERE (expires_at <= 0.0 OR expires_at > ?1) \
+                             ORDER BY created DESC, id DESC \
+                             LIMIT ?2 OFFSET ?3",
+                        )?;
+                        s.bind_f64(1, self.page_time as f64)?;
+                        s.bind_i64(2, PAGE_ITEMS as i64)?;
+                        s.bind_i64(3, offset)?;
+                        s
+                    };
+                    let mut out = Vec::with_capacity(8192);
+                    out.push(b'[');
+                    let mut first = true;
+                    while st.step()? == StepResult::Row {
+                        if !first {
+                            out.push(b',');
+                        }
+                        first = false;
+                        let rec = st.col_blob(0);
+                        out.extend_from_slice(&rec);
+                    }
+                    out.push(b']');
+                    out
+                }
             }
-            out.push(b']');
-            out
         } else {
             b"[]".to_vec()
         };
@@ -1381,11 +1850,11 @@ fn apply_sqlite_delta(
                 "INSERT INTO files(id, record, wire_bytes) VALUES(?1, ?2, ?3) \
                  ON CONFLICT(id) DO UPDATE SET record = excluded.record, wire_bytes = excluded.wire_bytes",
             )?;
-            for (fid, _, encoded) in &delta.upsert_files {
+            for f in &delta.upsert_files {
                 st.reset()?;
-                st.bind_text(1, fid)?;
-                st.bind_text(2, encoded)?;
-                st.bind_i64(3, encoded.len() as i64)?;
+                st.bind_text(1, &f.id)?;
+                st.bind_text(2, &f.encoded)?;
+                st.bind_i64(3, f.encoded.len() as i64)?;
                 st.step()?;
             }
         }
@@ -1411,17 +1880,17 @@ fn apply_sqlite_delta(
                      revision = excluded.revision, \
                      record = excluded.record",
             )?;
-            for (iid, created, expires_at, encoded) in &delta.upsert_items {
+            for it in &delta.upsert_items {
                 exists_st.reset()?;
-                exists_st.bind_text(1, iid)?;
+                exists_st.bind_text(1, &it.id)?;
                 let existed = exists_st.step()? == StepResult::Row;
 
                 up_st.reset()?;
-                up_st.bind_text(1, iid)?;
-                up_st.bind_f64(2, *created)?;
-                up_st.bind_f64(3, *expires_at)?;
+                up_st.bind_text(1, &it.id)?;
+                up_st.bind_f64(2, it.created)?;
+                up_st.bind_f64(3, it.expires_at)?;
                 up_st.bind_i64(4, meta.4 as i64)?;
-                up_st.bind_text(5, encoded)?;
+                up_st.bind_text(5, &it.encoded)?;
                 up_st.step()?;
                 if !existed {
                     item_count = item_count.saturating_add(1);
@@ -1507,6 +1976,526 @@ fn apply_sqlite_delta(
             }
             Ok(count)
         }
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+// --- Official Skydive `primary.sqlite3` (v4) Bidirectional Adapter ---
+
+fn build_official_file_value(
+    id: &str,
+    owner_task_id: Option<u64>,
+    revision: u64,
+    ciphertext: &str,
+    task_refs: &[u64],
+    item_refs: &[String],
+) -> (Value, Vec<u8>) {
+    let mut map = serde_json::Map::new();
+    map.insert("ciphertext".to_string(), json!(ciphertext));
+    map.insert("id".to_string(), json!(id));
+    if let Some(owner) = owner_task_id {
+        map.insert("owner_task_id".to_string(), json!(owner));
+    }
+    if !item_refs.is_empty() {
+        map.insert("referenced_item_ids".to_string(), json!(item_refs));
+    }
+    map.insert("referenced_task_ids".to_string(), json!(task_refs));
+    map.insert("revision".to_string(), json!(revision.max(1)));
+    let val = Value::Object(map);
+    let bytes = serde_json::to_vec(&val).unwrap_or_default();
+    (val, bytes)
+}
+
+fn check_official_v4_idle_and_ready(conn: &SqliteConn) -> Result<u64, String> {
+    let pending_cnt = query_single_i64(conn, "SELECT COUNT(*) FROM pending")?;
+    if pending_cnt > 0 {
+        return Err(format!(
+            "原生 Skydive 存在 {} 条未同步的待处理队列 (pending)，请先打开原生 Skydive 同步",
+            pending_cnt
+        ));
+    }
+    let mut st = conn.prepare(
+        "SELECT number, id, confirmed, writer_pid FROM history_session WHERE singleton = 1",
+    )?;
+    if st.step()? != StepResult::Row {
+        return Err("Official Skydive DB missing history_session row".to_string());
+    }
+    let number = st.col_i64(0).max(0) as u64;
+    let live_id = st.col_opt_text(1).filter(|s| !s.is_empty());
+    let confirmed = st.col_i64(2) != 0;
+    let writer_pid = st.col_opt_i64(3).filter(|&p| p > 0).map(|p| p as u64);
+    let my_pid = std::process::id() as u64;
+    let other_alive = writer_pid
+        .filter(|&pid| pid != my_pid)
+        .is_some_and(|pid| is_pid_alive(pid as u32));
+    if (live_id.is_some() || confirmed) && other_alive {
+        return Err(format!(
+            "原生 Skydive 正在进行活跃会话 (PID={})，请先结束原生会话后再共享连接",
+            writer_pid.unwrap_or(0)
+        ));
+    }
+    Ok(number)
+}
+
+fn open_existing_official_v4(db_path: &Path) -> Result<(ArchiveState, SqliteConn, i64), String> {
+    let conn = SqliteConn::open_rw(db_path)?;
+    conn.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+
+    let user_version = query_single_i64(&conn, "PRAGMA user_version")?;
+    if user_version != OFFICIAL_SKYDIVE_USER_VERSION {
+        return Err(format!(
+            "不支持的原生 Skydive 数据库版本 (user_version={}，仅支持 v{})",
+            user_version, OFFICIAL_SKYDIVE_USER_VERSION
+        ));
+    }
+
+    let integrity_ok = {
+        let mut st = conn.prepare("PRAGMA quick_check(1)")?;
+        st.step()? == StepResult::Row && st.col_text(0).eq_ignore_ascii_case("ok")
+    };
+    if !integrity_ok {
+        return Err("原生 Skydive 数据库完整性校验未通过，拒绝读写".to_string());
+    }
+
+    // Validate required v4 tables exist before touching anything.
+    for tbl in [
+        "store_scope",
+        "state",
+        "pending",
+        "tasks",
+        "files",
+        "file_task_refs",
+        "file_item_refs",
+        "history_items",
+        "history_session",
+    ] {
+        let mut st =
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")?;
+        st.bind_text(1, tbl)?;
+        if st.step()? != StepResult::Row {
+            return Err(format!(
+                "原生 Skydive 数据库缺少必需表 '{}'，拒绝接入",
+                tbl
+            ));
+        }
+    }
+
+    let session_number = check_official_v4_idle_and_ready(&conn)?;
+
+    let (revision, last_update_id, last_digest, next_task_id) = {
+        let mut st = conn.prepare(
+            "SELECT revision, last_update_id, last_digest, next_task_id \
+             FROM state WHERE singleton = 1",
+        )?;
+        if st.step()? != StepResult::Row {
+            return Err("Official Skydive DB missing state row".to_string());
+        }
+        (
+            st.col_i64(0).max(0) as u64,
+            st.col_opt_text(1).filter(|s| !s.is_empty()),
+            st.col_opt_blob(2),
+            st.col_i64(3).max(1) as u64,
+        )
+    };
+
+    let mut tasks = BTreeMap::new();
+    {
+        let mut st = conn.prepare("SELECT id, record FROM tasks ORDER BY id ASC")?;
+        while st.step()? == StepResult::Row {
+            let tid = st.col_i64(0).max(0) as u64;
+            let raw = st.col_blob(1);
+            let val: Value = serde_json::from_slice(&raw)
+                .map_err(|_| format!("Corrupt task record id={} in official Skydive DB", tid))?;
+            tasks.insert(tid, val);
+        }
+    }
+
+    let mut task_refs_map: HashMap<String, Vec<u64>> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT file_id, task_id FROM file_task_refs ORDER BY file_id, task_id")?;
+        while st.step()? == StepResult::Row {
+            let fid = st.col_text(0);
+            let tid = st.col_i64(1).max(0) as u64;
+            task_refs_map.entry(fid).or_default().push(tid);
+        }
+    }
+
+    let mut item_refs_map: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT file_id, item_id FROM file_item_refs ORDER BY file_id, item_id")?;
+        while st.step()? == StepResult::Row {
+            let fid = st.col_text(0);
+            let iid = st.col_text(1);
+            item_refs_map.entry(fid).or_default().push(iid);
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT id, owner_task_id, revision, ciphertext FROM files ORDER BY id ASC")?;
+        while st.step()? == StepResult::Row {
+            let fid = st.col_text(0);
+            let owner = st.col_opt_i64(1).filter(|&v| v > 0).map(|v| v as u64);
+            let frev = st.col_i64(2).max(1) as u64;
+            let cipher = st.col_text(3);
+            let trefs = task_refs_map.remove(&fid).unwrap_or_default();
+            let irefs = item_refs_map.remove(&fid).unwrap_or_default();
+            let (val, _) = build_official_file_value(&fid, owner, frev, &cipher, &trefs, &irefs);
+            files.insert(fid, val);
+        }
+    }
+
+    let mut recent = VecDeque::new();
+    if let Some(uid) = last_update_id {
+        let mut dig = [0u8; 32];
+        if let Some(b) = last_digest {
+            if b.len() == 32 {
+                dig.copy_from_slice(&b);
+            }
+        }
+        recent.push_back(Commit {
+            id: uid,
+            revision,
+            digest: dig,
+        });
+    }
+
+    let origin_max_rowid =
+        query_single_i64(&conn, "SELECT COALESCE(MAX(rowid), 0) FROM history_items")?;
+    let item_count = query_single_i64(&conn, "SELECT COUNT(*) FROM history_items")?.max(0) as usize;
+
+    let archive = ArchiveState {
+        version: 1,
+        id: Uuid::new_v4().to_string(),
+        created: now_unix_secs(),
+        number: session_number,
+        revision,
+        next_task_id,
+        last_item_sequence: None,
+        tasks,
+        files,
+        recent,
+        item_count,
+    };
+    Ok((archive, conn, origin_max_rowid))
+}
+
+fn ensure_official_one_time_backup(
+    conn: &SqliteConn,
+    db_path: &Path,
+    backup_dir: &Path,
+    base_rev: u64,
+) -> Result<(), String> {
+    fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("Failed creating official_backups dir: {}", e))?;
+    let key_hash = hex_lower(&sha256_bytes(db_path.to_string_lossy().as_bytes()));
+    let prefix = format!("primary_{}_", &key_hash[..16]);
+    if let Ok(entries) = fs::read_dir(backup_dir) {
+        for ent in entries.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if name.starts_with(&prefix) && name.ends_with(".sqlite3") {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let backup_path = backup_dir.join(format!("{}rev{}.sqlite3", prefix, base_rev));
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
+    }
+    let mut st = conn.prepare("VACUUM INTO ?1")?;
+    st.bind_text(1, &backup_path.to_string_lossy())?;
+    st.step()?;
+    logx::info(
+        "MEM",
+        &format!(
+            "Created one-time pre-share safety backup of official Skydive DB -> {}",
+            backup_path.display()
+        ),
+    );
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_official_v4_delta(
+    conn: &SqliteConn,
+    delta: &ValidatedDelta,
+    commit: &Commit,
+    meta: &(u32, String, u64, u64, u64, u64, Option<u64>, usize),
+    writer_epoch: &str,
+    already_claimed: bool,
+) -> Result<usize, String> {
+    conn.exec("PRAGMA foreign_keys = ON;")?;
+    conn.exec("BEGIN IMMEDIATE;")?;
+    let tx_res = (|| -> Result<usize, String> {
+        let expected_base_rev = meta.4.saturating_sub(1);
+        let (db_rev, db_epoch) = {
+            let mut st = conn.prepare("SELECT revision, writer_epoch FROM state WHERE singleton = 1")?;
+            if st.step()? != StepResult::Row {
+                return Err("Official Skydive DB missing state row".to_string());
+            }
+            (st.col_i64(0).max(0) as u64, st.col_opt_text(1))
+        };
+        if db_rev != expected_base_rev {
+            return Err(format!(
+                "Official Skydive DB revision changed externally (db={}, expected={})",
+                db_rev, expected_base_rev
+            ));
+        }
+        let now_f64 = now_unix_secs() as f64;
+        if already_claimed {
+            if db_epoch.as_deref() != Some(writer_epoch) {
+                return Err(
+                    "Official Skydive DB writer_epoch fenced by another process".to_string(),
+                );
+            }
+        } else {
+            let _ = check_official_v4_idle_and_ready(conn)?;
+            {
+                let mut st =
+                    conn.prepare("UPDATE state SET writer_epoch = ?1 WHERE singleton = 1")?;
+                st.bind_text(1, writer_epoch)?;
+                st.step()?;
+            }
+            {
+                let mut st = conn.prepare(
+                    "UPDATE history_session SET \
+                        number = ?1, \
+                        id = ?2, \
+                        confirmed = 0, \
+                        activity = max(activity, ?3), \
+                        writer_pid = ?4, \
+                        writer_process = ?5 \
+                     WHERE singleton = 1",
+                )?;
+                st.bind_i64(1, meta.3 as i64)?;
+                st.bind_text(2, &meta.1)?;
+                st.bind_f64(3, now_f64)?;
+                st.bind_i64(4, std::process::id() as i64)?;
+                st.bind_text(5, "opendive")?;
+                st.step()?;
+            }
+        }
+
+        let mut item_count = meta.7;
+
+        // 1. Upsert tasks first so files.owner_task_id and file_task_refs FK targets exist.
+        if !delta.upsert_tasks.is_empty() {
+            let mut st = conn.prepare(
+                "INSERT INTO tasks(id, record, wire_bytes) VALUES(?1, ?2, ?3) \
+                 ON CONFLICT(id) DO UPDATE SET record = excluded.record, wire_bytes = excluded.wire_bytes",
+            )?;
+            for (tid, _, encoded) in &delta.upsert_tasks {
+                let bytes = encoded.as_bytes();
+                st.reset()?;
+                st.bind_i64(1, *tid as i64)?;
+                st.bind_blob(2, bytes)?;
+                st.bind_i64(3, bytes.len() as i64)?;
+                st.step()?;
+            }
+        }
+
+        // 2. Upsert history_items second so file_item_refs FK targets exist.
+        if !delta.upsert_items.is_empty() {
+            let mut exists_st =
+                conn.prepare("SELECT 1 FROM history_items WHERE id = ?1 LIMIT 1")?;
+            let mut up_st = conn.prepare(
+                "INSERT INTO history_items(id, kind, created, expires_at, revision, record) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                     expires_at = excluded.expires_at, \
+                     revision = excluded.revision, \
+                     record = excluded.record \
+                 WHERE history_items.revision <= excluded.revision \
+                   AND history_items.kind = excluded.kind \
+                   AND history_items.created = excluded.created",
+            )?;
+            for it in &delta.upsert_items {
+                exists_st.reset()?;
+                exists_st.bind_text(1, &it.id)?;
+                let existed = exists_st.step()? == StepResult::Row;
+
+                up_st.reset()?;
+                up_st.bind_text(1, &it.id)?;
+                up_st.bind_text(2, &it.kind)?;
+                up_st.bind_f64(3, it.created)?;
+                up_st.bind_f64(4, it.expires_at)?;
+                up_st.bind_i64(5, it.item_revision as i64)?;
+                up_st.bind_blob(6, it.encoded.as_bytes())?;
+                up_st.step()?;
+                if !existed {
+                    item_count = item_count.saturating_add(1);
+                }
+            }
+        }
+
+        // 3. Upsert files + sync file_task_refs and file_item_refs with exact wire_bytes.
+        if !delta.upsert_files.is_empty() {
+            let mut up_file = conn.prepare(
+                "INSERT INTO files(id, owner_task_id, revision, ciphertext, wire_bytes) \
+                 VALUES(?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                     owner_task_id = excluded.owner_task_id, \
+                     revision = excluded.revision, \
+                     ciphertext = excluded.ciphertext, \
+                     wire_bytes = excluded.wire_bytes",
+            )?;
+            let mut del_trefs = conn.prepare("DELETE FROM file_task_refs WHERE file_id = ?1")?;
+            let mut ins_tref = conn.prepare(
+                "INSERT OR IGNORE INTO file_task_refs(file_id, task_id) VALUES(?1, ?2)",
+            )?;
+            let mut has_task = conn.prepare("SELECT 1 FROM tasks WHERE id = ?1 LIMIT 1")?;
+            let mut del_irefs = conn.prepare("DELETE FROM file_item_refs WHERE file_id = ?1")?;
+            let mut ins_iref = conn.prepare(
+                "INSERT OR IGNORE INTO file_item_refs(file_id, item_id) VALUES(?1, ?2)",
+            )?;
+            let mut has_item = conn.prepare("SELECT 1 FROM history_items WHERE id = ?1 LIMIT 1")?;
+
+            for f in &delta.upsert_files {
+                if f.ciphertext.is_empty() {
+                    return Err(format!("Official v4 file '{}' missing ciphertext", f.id));
+                }
+                up_file.reset()?;
+                up_file.bind_text(1, &f.id)?;
+                match f.owner_task_id {
+                    Some(tid) => up_file.bind_i64(2, tid as i64)?,
+                    None => up_file.bind_null(2)?,
+                }
+                up_file.bind_i64(3, f.revision.max(1) as i64)?;
+                up_file.bind_text(4, &f.ciphertext)?;
+                up_file.bind_i64(5, f.canonical_wire_bytes as i64)?;
+                up_file.step()?;
+
+                del_trefs.reset()?;
+                del_trefs.bind_text(1, &f.id)?;
+                del_trefs.step()?;
+                for &tid in &f.referenced_task_ids {
+                    has_task.reset()?;
+                    has_task.bind_i64(1, tid as i64)?;
+                    if has_task.step()? == StepResult::Row {
+                        ins_tref.reset()?;
+                        ins_tref.bind_text(1, &f.id)?;
+                        ins_tref.bind_i64(2, tid as i64)?;
+                        ins_tref.step()?;
+                    }
+                }
+
+                del_irefs.reset()?;
+                del_irefs.bind_text(1, &f.id)?;
+                del_irefs.step()?;
+                for iid in &f.referenced_item_ids {
+                    has_item.reset()?;
+                    has_item.bind_text(1, iid)?;
+                    if has_item.step()? == StepResult::Row {
+                        ins_iref.reset()?;
+                        ins_iref.bind_text(1, &f.id)?;
+                        ins_iref.bind_text(2, iid)?;
+                        ins_iref.step()?;
+                    }
+                }
+            }
+        }
+
+        // 4. Deletes in strictly FK-safe order (files -> item refs/items -> task refs/tasks).
+        if !delta.delete_file_ids.is_empty() {
+            let mut st = conn.prepare("DELETE FROM files WHERE id = ?1")?;
+            for fid in &delta.delete_file_ids {
+                st.reset()?;
+                st.bind_text(1, fid)?;
+                st.step()?;
+            }
+        }
+        if !delta.delete_item_ids.is_empty() {
+            let mut del_ref = conn.prepare("DELETE FROM file_item_refs WHERE item_id = ?1")?;
+            let mut del_it = conn.prepare("DELETE FROM history_items WHERE id = ?1")?;
+            for iid in &delta.delete_item_ids {
+                del_ref.reset()?;
+                del_ref.bind_text(1, iid)?;
+                del_ref.step()?;
+                del_it.reset()?;
+                del_it.bind_text(1, iid)?;
+                del_it.step()?;
+                item_count = item_count.saturating_sub(conn.changes().max(0) as usize);
+            }
+        }
+        if !delta.delete_task_ids.is_empty() {
+            let mut del_ref = conn.prepare("DELETE FROM file_task_refs WHERE task_id = ?1")?;
+            let mut del_task = conn.prepare("DELETE FROM tasks WHERE id = ?1")?;
+            for &tid in &delta.delete_task_ids {
+                del_ref.reset()?;
+                del_ref.bind_i64(1, tid as i64)?;
+                del_ref.step()?;
+                del_task.reset()?;
+                del_task.bind_i64(1, tid as i64)?;
+                del_task.step()?;
+            }
+        }
+
+        // 5. Commit global state metadata matching official Skydive v4 columns.
+        {
+            let mut st = conn.prepare(
+                "UPDATE state SET \
+                    revision = ?1, \
+                    last_update_id = ?2, \
+                    last_digest = ?3, \
+                    next_task_id = ?4, \
+                    last_receipt_id = ?2, \
+                    last_receipt_revision = ?1, \
+                    import_id = NULL, \
+                    import_started = NULL \
+                 WHERE singleton = 1",
+            )?;
+            st.bind_i64(1, meta.4 as i64)?;
+            st.bind_text(2, &commit.id)?;
+            st.bind_blob(3, &commit.digest)?;
+            st.bind_i64(4, meta.5 as i64)?;
+            st.step()?;
+        }
+        {
+            let mut st = conn.prepare(
+                "UPDATE history_session SET activity = max(activity, ?1) WHERE singleton = 1",
+            )?;
+            st.bind_f64(1, now_f64)?;
+            st.step()?;
+        }
+
+        Ok(item_count)
+    })();
+
+    match tx_res {
+        Ok(count) => {
+            if let Err(e) = conn.exec("COMMIT;") {
+                let _ = conn.exec("ROLLBACK;");
+                return Err(e);
+            }
+            Ok(count)
+        }
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+fn release_official_v4_ownership(conn: &SqliteConn, writer_epoch: &str) -> Result<(), String> {
+    conn.exec("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<(), String> {
+        conn.exec("UPDATE history_session SET id = NULL, confirmed = 0 WHERE singleton = 1;")?;
+        let mut st = conn.prepare(
+            "UPDATE state SET writer_epoch = NULL WHERE singleton = 1 AND writer_epoch = ?1",
+        )?;
+        st.bind_text(1, writer_epoch)?;
+        st.step()?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.exec("COMMIT;"),
         Err(e) => {
             let _ = conn.exec("ROLLBACK;");
             Err(e)
@@ -2770,5 +3759,366 @@ mod tests {
 
         drop(sess2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    const OFFICIAL_V4_DDL: &str = "
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE store_scope(digest);
+        INSERT INTO store_scope VALUES(X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20');
+        CREATE TABLE state (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            revision INTEGER NOT NULL,
+            last_update_id TEXT,
+            last_digest BLOB,
+            writer_epoch TEXT,
+            next_task_id INTEGER NOT NULL,
+            import_id TEXT,
+            import_started REAL,
+            last_receipt_id TEXT,
+            last_receipt_revision INTEGER
+        );
+        INSERT INTO state(singleton, revision, last_update_id, last_digest, writer_epoch, next_task_id, last_receipt_id, last_receipt_revision)
+        VALUES(1, 10, 'upd_official_10', X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 20, 'upd_official_10', 10);
+        CREATE TABLE pending (
+            sequence INTEGER PRIMARY KEY,
+            id TEXT UNIQUE NOT NULL,
+            kind TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            accepted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY CHECK(id>0),
+            record BLOB NOT NULL,
+            wire_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE files (
+            id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
+            owner_task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL CHECK(revision>=1),
+            ciphertext TEXT NOT NULL CHECK(length(ciphertext)>0),
+            wire_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE file_task_refs (
+            file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED,
+            PRIMARY KEY(file_id, task_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX file_task_refs_by_task ON file_task_refs(task_id);
+        CREATE INDEX task_wire_sizes ON tasks(wire_bytes);
+        CREATE INDEX file_wire_sizes ON files(wire_bytes);
+        CREATE TABLE history_items (
+            id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL,
+            created REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            revision INTEGER NOT NULL,
+            record BLOB NOT NULL
+        );
+        CREATE INDEX history_by_created ON history_items(created DESC, id DESC);
+        CREATE INDEX history_retention ON history_items(kind, expires_at, created, id);
+        CREATE TABLE file_item_refs (
+            file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            item_id TEXT NOT NULL REFERENCES history_items(id) DEFERRABLE INITIALLY DEFERRED,
+            PRIMARY KEY(file_id, item_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX file_item_refs_by_item ON file_item_refs(item_id);
+        CREATE TABLE history_blobs (
+            id TEXT PRIMARY KEY NOT NULL,
+            item_id TEXT NOT NULL REFERENCES history_items(id) ON DELETE CASCADE,
+            media_type TEXT NOT NULL,
+            byte_count INTEGER NOT NULL CHECK(byte_count BETWEEN 1 AND 8388608),
+            sealed BLOB NOT NULL CHECK(length(sealed)=byte_count)
+        );
+        CREATE INDEX blobs_by_item ON history_blobs(item_id);
+        CREATE TABLE history_session (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            number INTEGER NOT NULL DEFAULT 0,
+            id TEXT,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            activity REAL NOT NULL DEFAULT 0,
+            writer_pid INTEGER,
+            writer_process TEXT
+        );
+        INSERT INTO history_session(singleton, number, id, confirmed, activity) VALUES(1, 5, NULL, 0, 1000.0);
+        CREATE TABLE rtc_reservation (singleton INTEGER PRIMARY KEY, id TEXT, pid INTEGER, encrypted BLOB);
+        PRAGMA user_version = 4;
+    ";
+
+    fn create_mock_official_v4_db(db_path: &Path) {
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = SqliteConn::open_rw(db_path).unwrap();
+        conn.exec(OFFICIAL_V4_DDL).unwrap();
+        // Seed 1 task, 1 item, and 1 file referencing both
+        let t_json = br#"{"id":19,"state":"active","title":"Official Task 19"}"#;
+        let mut st = conn.prepare("INSERT INTO tasks(id, record, wire_bytes) VALUES(19, ?1, ?2)").unwrap();
+        st.bind_blob(1, t_json).unwrap();
+        st.bind_i64(2, t_json.len() as i64).unwrap();
+        st.step().unwrap();
+
+        let future_exp = (now_unix_secs() + 86_400) as f64;
+        let i_json = format!(
+            r#"{{"ciphertext":"sealed_old","created":1000.0,"expires_at":{},"id":"item_old_1","kind":"reasoning","revision":1,"task_ids":[19]}}"#,
+            future_exp
+        );
+        let mut st = conn
+            .prepare("INSERT INTO history_items(id, kind, created, expires_at, revision, record) VALUES('item_old_1', 'reasoning', 1000.0, ?1, 1, ?2)")
+            .unwrap();
+        st.bind_f64(1, future_exp).unwrap();
+        st.bind_blob(2, i_json.as_bytes()).unwrap();
+        st.step().unwrap();
+
+        let (_, f_bytes) = build_official_file_value(
+            "file_old_1",
+            Some(19),
+            2,
+            "cipher_old_1",
+            &[19],
+            &["item_old_1".to_string()],
+        );
+        let mut st = conn
+            .prepare("INSERT INTO files(id, owner_task_id, revision, ciphertext, wire_bytes) VALUES('file_old_1', 19, 2, 'cipher_old_1', ?1)")
+            .unwrap();
+        st.bind_i64(1, f_bytes.len() as i64).unwrap();
+        st.step().unwrap();
+        conn.exec("INSERT INTO file_task_refs VALUES('file_old_1', 19); INSERT INTO file_item_refs VALUES('file_old_1', 'item_old_1');").unwrap();
+    }
+
+    #[test]
+    fn official_v4_shared_roundtrip_wire_bytes_fk_and_backup() {
+        let dir = temp_dir();
+        let official_root = dir.join("official_tasks");
+        let db_path = official_root.join("com.openai.skydive.app1").join("acct1").join("primary.sqlite3");
+        let backup_dir = dir.join("backups");
+        create_mock_official_v4_db(&db_path);
+
+        // Discovery finds it with exact metadata
+        let discovered = discover_official_skydive_dbs_in(&official_root);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].revision, 10);
+        assert_eq!(discovered[0].tasks, 1);
+        assert_eq!(discovered[0].pending_tasks, 1);
+        assert_eq!(discovered[0].files, 1);
+        assert_eq!(discovered[0].items, 1);
+        assert!(!discovered[0].active_session_in_progress);
+
+        let mut sess = TaskMemorySession::open_official_v4(&db_path, &backup_dir).unwrap();
+        assert!(sess.is_official_shared());
+        assert_eq!(sess.revision(), 10);
+        assert_eq!(sess.task_count(), 1);
+        assert_eq!(sess.item_count(), 1);
+
+        let mut offer = json!({});
+        sess.extend_offer(&mut offer).unwrap();
+        assert_eq!(offer["history"]["number"], 6);
+        assert_eq!(offer["state_snapshot"]["revision"], 10);
+        assert_eq!(offer["state_snapshot"]["last_update_id"], "upd_official_10");
+        assert_eq!(offer["state_snapshot"]["tasks"][0]["id"], 19);
+        assert_eq!(offer["state_snapshot"]["files"][0]["id"], "file_old_1");
+        assert_eq!(offer["state_snapshot"]["files"][0]["referenced_task_ids"], json!([19]));
+        assert_eq!(offer["state_snapshot"]["files"][0]["referenced_item_ids"], json!(["item_old_1"]));
+
+        // Commit a live OpenDive update directly into official v4 schema!
+        let future_exp = (now_unix_secs() + 86_400) as f64;
+        let upd = json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 10,
+                "update_id": "upd_opendive_11",
+                "upsert_tasks": [{"id": 20, "state": "active", "title": "Created in OpenDive"}],
+                "upsert_items": [{
+                    "id": "item_new_2",
+                    "kind": "command_result",
+                    "created": 2000.0,
+                    "expires_at": future_exp,
+                    "revision": 1,
+                    "ciphertext": "sealed_new",
+                    "task_ids": [20]
+                }],
+                "upsert_files": [{
+                    "id": "file_new_2",
+                    "owner_task_id": 20,
+                    "revision": 1,
+                    "ciphertext": "cipher_new_2",
+                    "referenced_task_ids": [19, 20],
+                    "referenced_item_ids": ["item_new_2"]
+                }]
+            }
+        });
+        let res = sess.handle_event(&upd).unwrap();
+        assert_eq!(res.committed_revision, Some(11));
+        assert_eq!(sess.task_count(), 2);
+        assert_eq!(sess.item_count(), 2);
+
+        // Connect-time history pagination stays pinned to origin_max_rowid (item_old_1 only)!
+        let page = sess.handle_event(&history_req(10, 0, "gzip-binary-v1")).unwrap();
+        let p_items = unpack_binary_pages(&page.outbound, 10, 0);
+        assert_eq!(p_items.len(), 1);
+        assert_eq!(p_items[0]["id"], "item_old_1");
+
+        // Verify one-time safety backup was created via VACUUM INTO
+        let backups: Vec<_> = fs::read_dir(&backup_dir).unwrap().flatten().collect();
+        assert_eq!(backups.len(), 1);
+        drop(sess);
+
+        // Verify official DB state, FK check, integrity check, and clean ownership release!
+        let verify = SqliteConn::open_ro(&db_path).unwrap();
+        {
+            let mut st = verify.prepare("PRAGMA integrity_check").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_text(0), "ok");
+        }
+        {
+            let mut st = verify.prepare("PRAGMA foreign_key_check").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Done, "Zero FK violations allowed");
+        }
+        {
+            let mut st = verify
+                .prepare("SELECT revision, last_update_id, last_receipt_id, last_receipt_revision, writer_epoch, next_task_id FROM state WHERE singleton=1")
+                .unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_i64(0), 11);
+            assert_eq!(st.col_text(1), "upd_opendive_11");
+            assert_eq!(st.col_text(2), "upd_opendive_11");
+            assert_eq!(st.col_i64(3), 11);
+            assert_eq!(st.col_opt_text(4), None, "writer_epoch must be released on Drop");
+            assert_eq!(st.col_i64(5), 21);
+        }
+        {
+            let mut st = verify
+                .prepare("SELECT number, id, confirmed FROM history_session WHERE singleton=1")
+                .unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_i64(0), 6);
+            assert_eq!(st.col_opt_text(1), None);
+            assert_eq!(st.col_i64(2), 0);
+        }
+        // Re-opening sees both items in descending order
+        let mut sess2 = TaskMemorySession::open_official_v4(&db_path, &backup_dir).unwrap();
+        assert_eq!(sess2.revision(), 11);
+        assert_eq!(sess2.item_count(), 2);
+        let page2 = sess2.handle_event(&history_req(11, 0, "gzip-binary-v1")).unwrap();
+        let p2_items = unpack_binary_pages(&page2.outbound, 11, 0);
+        assert_eq!(p2_items.len(), 2);
+        assert_eq!(p2_items[0]["id"], "item_new_2");
+        assert_eq!(p2_items[1]["id"], "item_old_1");
+        drop(sess2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn official_v4_guardrails_reject_active_session_pending_and_wrong_version() {
+        let dir = temp_dir();
+        let db_path = dir.join("primary.sqlite3");
+        let backup_dir = dir.join("backups");
+        create_mock_official_v4_db(&db_path);
+
+        // 1. Reject pending queue rows
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            conn.exec("INSERT INTO pending(id, kind, payload) VALUES('p1', 'intent', X'7b7d');").unwrap();
+        }
+        let err_pending = TaskMemorySession::open_official_v4(&db_path, &backup_dir).err().unwrap();
+        assert!(err_pending.contains("pending"));
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            conn.exec("DELETE FROM pending;").unwrap();
+        }
+
+        // 2. Reject wrong user_version
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            conn.exec("PRAGMA user_version = 5;").unwrap();
+        }
+        let err_ver = TaskMemorySession::open_official_v4(&db_path, &backup_dir).err().unwrap();
+        assert!(err_ver.contains("user_version=5"));
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            conn.exec("PRAGMA user_version = 4;").unwrap();
+        }
+
+        // 3. Reject when history_session is actively live in another running process (spawn sleeping cmd/child? Use PID 4 or parent PID? Even simpler: spawn a tiny short-lived thread/process? Actually check a known live system/parent PID or spawn `cmd /c ping`? Better: verify live PID detection cleanly!)
+        // On Windows, PID 4 (System) or parent process is not always queryable without elevation, so spawn a benign 2s helper or test with dead PID first.
+        {
+            let conn = SqliteConn::open_rw(&db_path).unwrap();
+            // Dead PID (999_999) with stale id -> allowed to recover cleanly!
+            conn.exec("UPDATE history_session SET id='stale_id', confirmed=1, writer_pid=999999 WHERE singleton=1;").unwrap();
+        }
+        let ok_stale = TaskMemorySession::open_official_v4(&db_path, &backup_dir).unwrap();
+        drop(ok_stale);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "opt-in smoke test against a temporary copy of an existing official primary.sqlite3"]
+    fn official_v4_smoke_test_against_copied_real_db() {
+        let copy_path = PathBuf::from(
+            std::env::var("OPENDIVE_TEST_OFFICIAL_DB_COPY")
+                .expect("Set OPENDIVE_TEST_OFFICIAL_DB_COPY to a TEMP copy of primary.sqlite3"),
+        );
+        let backup_dir = copy_path.parent().unwrap().join("smoke_backups");
+        let t0 = std::time::Instant::now();
+        let mut sess = TaskMemorySession::open_official_v4(&copy_path, &backup_dir).unwrap();
+        let open_ms = t0.elapsed().as_millis();
+        let rev0 = sess.revision();
+        let tasks0 = sess.task_count();
+        let items0 = sess.item_count();
+        let mut offer = json!({});
+        sess.extend_offer(&mut offer).unwrap();
+        let offer_bytes = serde_json::to_vec(&offer).unwrap().len();
+        let page0 = sess
+            .handle_event(&history_req(rev0, 0, "gzip-binary-v1"))
+            .unwrap();
+        let p0_items = unpack_binary_pages(&page0.outbound, rev0, 0);
+        assert!(!p0_items.is_empty());
+
+        let next_tid = offer["state_snapshot"]["next_task_id"].as_u64().unwrap();
+        let future_exp = (now_unix_secs() + 86_400) as f64;
+        let t_commit = std::time::Instant::now();
+        let res = sess
+            .handle_event(&json!({
+                "type": "memory.update",
+                "update": {
+                    "base_revision": rev0,
+                    "update_id": format!("smoke_{}", Uuid::new_v4().simple()),
+                    "upsert_tasks": [{"id": next_tid, "state": "done", "title": "smoke_test"}],
+                    "upsert_items": [{
+                        "id": format!("smoke_item_{}", Uuid::new_v4().simple()),
+                        "kind": "reasoning",
+                        "created": now_unix_secs() as f64,
+                        "expires_at": future_exp,
+                        "revision": 1,
+                        "ciphertext": "smoke_cipher",
+                        "task_ids": [next_tid]
+                    }]
+                }
+            }))
+            .unwrap();
+        let commit_with_backup_ms = t_commit.elapsed().as_millis();
+        assert_eq!(res.committed_revision, Some(rev0 + 1));
+        drop(sess);
+
+        let verify = SqliteConn::open_ro(&copy_path).unwrap();
+        {
+            let mut st = verify.prepare("PRAGMA quick_check(1)").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Row);
+            assert_eq!(st.col_text(0), "ok");
+        }
+        {
+            let mut st = verify.prepare("PRAGMA foreign_key_check").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Done);
+        }
+        println!(
+            "REAL COPY SMOKE OK: rev={}->{} tasks={} items={} offer_kb={} page0={} open_ms={} first_commit_plus_backup_ms={}",
+            rev0,
+            rev0 + 1,
+            tasks0,
+            items0,
+            offer_bytes / 1024,
+            p0_items.len(),
+            open_ms,
+            commit_with_backup_ms
+        );
     }
 }

@@ -848,6 +848,9 @@ impl AppState {
             audio_file: None,
             interactive: true,
             task_memory_enabled: settings.task_memory_enabled,
+            share_official_skydive_db: settings.share_official_skydive_db,
+            official_skydive_db_path: settings.official_skydive_db_path,
+            official_skydive_account_key: settings.official_skydive_account_key,
         };
 
         self.session = Some(SessionHandle {
