@@ -1234,7 +1234,8 @@
         box.textContent = `状态：${status} · 本地暂无原生任务归档`;
         return;
       }
-      box.textContent = `状态：${status} · rev=${s.max_revision || 0} · ${s.total_tasks || 0} 个任务（${s.pending_tasks || 0} 个进行中/排队）· ${s.total_items || 0} 条记录 · ${kb} KB`;
+      const engine = s.storage_engine ? ` · ${s.storage_engine}` : '';
+      box.textContent = `状态：${status} · rev=${s.max_revision || 0} · ${s.total_tasks || 0} 个任务（${s.pending_tasks || 0} 个进行中/排队）· ${s.total_items || 0} 条记录 · ${kb} KB${engine}`;
     }
 
     $('btn-tm-toggle').addEventListener('click', async () => {
@@ -1245,7 +1246,7 @@
     $('btn-tm-reset').addEventListener('click', () => {
       openConfirm(
         '重置原生任务记忆归档？',
-        '仅清空 OpenAI 原生 Task Memory Beta 加密归档（task_memory/*.json），保留你的 memory.md、preferences.md 与手写笔记。请先停止正在运行的会话。',
+        '仅清空 OpenAI 原生 Task Memory 加密归档（task_memory/*.sqlite3 / *.json），保留你的 memory.md、preferences.md 与手写笔记。请先停止正在运行的会话。',
         '确认重置归档',
         async () => {
           const res = await api('/api/task-memory/reset', { method: 'POST', body: '{}' });

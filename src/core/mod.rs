@@ -5,5 +5,6 @@ pub mod proxy;
 pub mod recorder;
 pub mod safety;
 pub mod session;
+pub mod sqlite_win;
 pub mod task_memory;
 pub mod vfs;
