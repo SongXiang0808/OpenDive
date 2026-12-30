@@ -188,6 +188,74 @@ impl Drop for TaskMemorySession {
     }
 }
 
+struct ArchiveRollback {
+    revision: u64,
+    next_task_id: u64,
+    last_item_sequence: Option<u64>,
+    tasks: Vec<(u64, Option<Value>)>,
+    files: Vec<(String, Option<Value>)>,
+    items: Vec<(String, Option<Value>)>,
+    evicted_commit: Option<Commit>,
+    pushed_commit: bool,
+}
+
+impl ArchiveRollback {
+    fn capture(archive: &Archive) -> Self {
+        Self {
+            revision: archive.revision,
+            next_task_id: archive.next_task_id,
+            last_item_sequence: archive.last_item_sequence,
+            tasks: Vec::new(),
+            files: Vec::new(),
+            items: Vec::new(),
+            evicted_commit: None,
+            pushed_commit: false,
+        }
+    }
+
+    fn restore(self, archive: &mut Archive) {
+        if self.pushed_commit {
+            archive.recent.pop_back();
+        }
+        if let Some(evicted) = self.evicted_commit {
+            archive.recent.push_front(evicted);
+        }
+        for (k, prev) in self.items.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    archive.items.insert(k, v);
+                }
+                None => {
+                    archive.items.remove(&k);
+                }
+            }
+        }
+        for (k, prev) in self.files.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    archive.files.insert(k, v);
+                }
+                None => {
+                    archive.files.remove(&k);
+                }
+            }
+        }
+        for (k, prev) in self.tasks.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    archive.tasks.insert(k, v);
+                }
+                None => {
+                    archive.tasks.remove(&k);
+                }
+            }
+        }
+        archive.revision = self.revision;
+        archive.next_task_id = self.next_task_id;
+        archive.last_item_sequence = self.last_item_sequence;
+    }
+}
+
 impl Archive {
     fn fresh() -> Self {
         Self {
@@ -231,7 +299,10 @@ impl Archive {
         Ok(snap)
     }
 
-    fn mutate(&mut self, u: &Value) -> Result<(Vec<TaskMirrorDelta>, bool), String> {
+    fn mutate_in_place(
+        &mut self,
+        u: &Value,
+    ) -> Result<(Vec<TaskMirrorDelta>, bool, ArchiveRollback), String> {
         let base_rev = req_u64(u, "base_revision")?;
         if base_rev != self.revision {
             return Err(format!(
@@ -259,103 +330,120 @@ impl Archive {
             }
         }
 
-        let mut deltas = Vec::new();
-        let mut snapshot_changed = false;
-        for id in opt_list(u, "delete_task_ids")? {
-            let tid = id
-                .as_u64()
-                .ok_or_else(|| "Invalid delete_task_ids entry".to_string())?;
-            self.tasks.remove(&tid);
-            snapshot_changed = true;
-            deltas.push(TaskMirrorDelta {
-                id: tid,
-                title: None,
-                state: None,
-                deleted: true,
-            });
-        }
-        for t in opt_list(u, "upsert_tasks")? {
-            let tid = req_u64(t, "id")?;
-            let next_id = tid
-                .checked_add(1)
-                .ok_or_else(|| "Task ID overflow".to_string())?;
-            self.next_task_id = self.next_task_id.max(next_id);
-            self.tasks.insert(tid, t.clone());
-            snapshot_changed = true;
-            let label = t
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    t.get("request")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .map(String::from);
-            deltas.push(TaskMirrorDelta {
-                id: tid,
-                title: label,
-                state: t
-                    .get("state")
+        let mut rb = ArchiveRollback::capture(self);
+        let res = (|| -> Result<(Vec<TaskMirrorDelta>, bool), String> {
+            let mut deltas = Vec::new();
+            let mut snapshot_changed = false;
+            for id in opt_list(u, "delete_task_ids")? {
+                let tid = id
+                    .as_u64()
+                    .ok_or_else(|| "Invalid delete_task_ids entry".to_string())?;
+                let prev = self.tasks.remove(&tid);
+                rb.tasks.push((tid, prev));
+                snapshot_changed = true;
+                deltas.push(TaskMirrorDelta {
+                    id: tid,
+                    title: None,
+                    state: None,
+                    deleted: true,
+                });
+            }
+            for t in opt_list(u, "upsert_tasks")? {
+                let tid = req_u64(t, "id")?;
+                let next_id = tid
+                    .checked_add(1)
+                    .ok_or_else(|| "Task ID overflow".to_string())?;
+                self.next_task_id = self.next_task_id.max(next_id);
+                let prev = self.tasks.insert(tid, t.clone());
+                rb.tasks.push((tid, prev));
+                snapshot_changed = true;
+                let label = t
+                    .get("title")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(String::from),
-                deleted: false,
-            });
-        }
-        if let Some(raw) = u.get("next_task_id") {
-            if !raw.is_null() {
-                let nid = raw
-                    .as_u64()
-                    .ok_or_else(|| "Invalid next_task_id".to_string())?;
-                self.next_task_id = self.next_task_id.max(nid);
+                    .or_else(|| {
+                        t.get("request")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(String::from);
+                deltas.push(TaskMirrorDelta {
+                    id: tid,
+                    title: label,
+                    state: t
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    deleted: false,
+                });
             }
-        }
-        for id in opt_list(u, "delete_file_ids")? {
-            let fid = id
-                .as_str()
-                .ok_or_else(|| "Invalid delete_file_ids entry".to_string())?;
-            self.files.remove(fid);
-            snapshot_changed = true;
-        }
-        for entry in opt_list(u, "upsert_files")? {
-            let fid = req_str(entry, "id")?;
-            self.files.insert(fid.to_owned(), entry.clone());
-            snapshot_changed = true;
-        }
-        for id in opt_list(u, "delete_item_ids")? {
-            let iid = id
-                .as_str()
-                .ok_or_else(|| "Invalid delete_item_ids entry".to_string())?;
-            self.items.remove(iid);
-        }
-        let upsert_items = opt_list(u, "upsert_items")?;
-        if upsert_items.len() > MAX_ITEMS {
-            return Err("Task history full (exceeds 10,000 items)".to_string());
-        }
-        for entry in upsert_items {
-            let iid = req_str(entry, "id")?;
-            self.items.insert(iid.to_owned(), entry.clone());
-            if self.items.len() > MAX_ITEMS {
+            if let Some(raw) = u.get("next_task_id") {
+                if !raw.is_null() {
+                    let nid = raw
+                        .as_u64()
+                        .ok_or_else(|| "Invalid next_task_id".to_string())?;
+                    self.next_task_id = self.next_task_id.max(nid);
+                }
+            }
+            for id in opt_list(u, "delete_file_ids")? {
+                let fid = id
+                    .as_str()
+                    .ok_or_else(|| "Invalid delete_file_ids entry".to_string())?;
+                let prev = self.files.remove(fid);
+                rb.files.push((fid.to_owned(), prev));
+                snapshot_changed = true;
+            }
+            for entry in opt_list(u, "upsert_files")? {
+                let fid = req_str(entry, "id")?;
+                let prev = self.files.insert(fid.to_owned(), entry.clone());
+                rb.files.push((fid.to_owned(), prev));
+                snapshot_changed = true;
+            }
+            for id in opt_list(u, "delete_item_ids")? {
+                let iid = id
+                    .as_str()
+                    .ok_or_else(|| "Invalid delete_item_ids entry".to_string())?;
+                let prev = self.items.remove(iid);
+                rb.items.push((iid.to_owned(), prev));
+            }
+            let upsert_items = opt_list(u, "upsert_items")?;
+            if upsert_items.len() > MAX_ITEMS {
                 return Err("Task history full (exceeds 10,000 items)".to_string());
             }
-        }
-        if let Some(raw) = u.get("last_item_sequence") {
-            if !raw.is_null() {
-                let seq = raw
-                    .as_u64()
-                    .ok_or_else(|| "Invalid last_item_sequence".to_string())?;
-                self.last_item_sequence = Some(seq);
+            for entry in upsert_items {
+                let iid = req_str(entry, "id")?;
+                let prev = self.items.insert(iid.to_owned(), entry.clone());
+                rb.items.push((iid.to_owned(), prev));
+                if self.items.len() > MAX_ITEMS {
+                    return Err("Task history full (exceeds 10,000 items)".to_string());
+                }
+            }
+            if let Some(raw) = u.get("last_item_sequence") {
+                if !raw.is_null() {
+                    let seq = raw
+                        .as_u64()
+                        .ok_or_else(|| "Invalid last_item_sequence".to_string())?;
+                    self.last_item_sequence = Some(seq);
+                }
+            }
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| "Revision overflow".to_string())?;
+            Ok((deltas, snapshot_changed))
+        })();
+
+        match res {
+            Ok((deltas, snapshot_changed)) => Ok((deltas, snapshot_changed, rb)),
+            Err(e) => {
+                rb.restore(self);
+                Err(e)
             }
         }
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| "Revision overflow".to_string())?;
-        Ok((deltas, snapshot_changed))
     }
 }
 
@@ -373,7 +461,11 @@ impl TaskMemorySession {
         }
 
         let lock_path = dir.join(format!("{}.lock", key));
-        let lock_file = open_exclusive_lock(&lock_path)?;
+        // Wait briefly for a just-stopped session to drop its exclusive lock on rapid reconnect.
+        let lock_file = open_exclusive_lock_with_wait(
+            &lock_path,
+            std::time::Duration::from_millis(1200),
+        )?;
         let path = dir.join(format!("{}.json", key));
         if let Ok(m) = fs::symlink_metadata(&path) {
             if m.file_type().is_symlink() {
@@ -639,25 +731,30 @@ impl TaskMemorySession {
             }
             (old.revision, Vec::new())
         } else {
-            let mut next = self.archive.clone();
-            let (deltas, snapshot_changed) = next.mutate(u)?;
-            next.recent.push_back(Commit {
+            let (deltas, snapshot_changed, mut rb) = self.archive.mutate_in_place(u)?;
+            if self.archive.recent.len() >= MAX_RECENT_COMMITS {
+                rb.evicted_commit = self.archive.recent.pop_front();
+            }
+            self.archive.recent.push_back(Commit {
                 id: id.to_owned(),
-                revision: next.revision,
+                revision: self.archive.revision,
                 digest: digest_bytes,
             });
-            while next.recent.len() > MAX_RECENT_COMMITS {
-                next.recent.pop_front();
-            }
+            rb.pushed_commit = true;
             if snapshot_changed {
-                next.snapshot()?;
+                if let Err(e) = self.archive.snapshot() {
+                    rb.restore(&mut self.archive);
+                    return Err(e);
+                }
             }
             // High-frequency item-only reasoning updates (~3/s) use atomic page-cache replacement
             // to avoid stalling the DataChannel event loop with repeated physical disk fsyncs;
             // task/file updates and session Drop always perform a durable fsync.
-            let durable = snapshot_changed || next.revision == 1;
-            save_archive_atomic(&self.path, &next, durable)?;
-            self.archive = next;
+            let durable = snapshot_changed || self.archive.revision == 1;
+            if let Err(e) = save_archive_atomic(&self.path, &self.archive, durable) {
+                rb.restore(&mut self.archive);
+                return Err(e);
+            }
             self.needs_durable_sync = !durable;
             (self.archive.revision, deltas)
         };
@@ -825,7 +922,7 @@ fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_exclusive_lock(path: &Path) -> Result<File, String> {
+fn open_exclusive_lock_io(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
@@ -834,16 +931,41 @@ fn open_exclusive_lock(path: &Path) -> Result<File, String> {
         // Exclusive lock (`share_mode(0)`) + do not follow reparse points.
         opts.share_mode(0).custom_flags(0x0020_0000);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("Task memory archive in use or inaccessible: {}", e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed checking task_memory lock metadata: {}", e))?;
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err("Invalid task_memory lock file".to_string());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid task_memory lock file",
+        ));
     }
     Ok(file)
+}
+
+fn open_exclusive_lock(path: &Path) -> Result<File, String> {
+    open_exclusive_lock_io(path)
+        .map_err(|e| format!("Task memory archive in use or inaccessible: {}", e))
+}
+
+fn open_exclusive_lock_with_wait(
+    path: &Path,
+    max_wait: std::time::Duration,
+) -> Result<File, String> {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match open_exclusive_lock_io(path) {
+            Ok(file) => return Ok(file),
+            Err(e) => {
+                let is_busy = e.raw_os_error() == Some(32)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                if is_busy && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    continue;
+                }
+                return Err(format!("Task memory archive in use or inaccessible: {}", e));
+            }
+        }
+    }
 }
 
 fn read_archive(path: &Path) -> Result<Archive, String> {
@@ -1466,6 +1588,55 @@ mod tests {
         let removed2 = reset_all(&dir).unwrap();
         assert_eq!(removed2, 1);
         assert!(!dir.join("acct_a.json").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_place_commit_rolls_back_atomically_on_validation_error() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "rollback_test").unwrap();
+        sess.handle_event(&first_update()).unwrap();
+        assert_eq!(sess.revision(), 1);
+        assert_eq!(sess.task_count(), 1);
+        assert_eq!(sess.item_count(), 2);
+
+        // Update touches valid task & file changes first, then fails on an invalid item entry
+        let bad = json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 1,
+                "update_id": "upd_bad",
+                "delete_task_ids": [7],
+                "upsert_tasks": [{"id": 99, "title": "Should rollback", "state": "active"}],
+                "upsert_files": [{"id": "doc_bad", "ciphertext": "x"}],
+                "upsert_items": [
+                    {"id": "3", "created": 3.0, "text": "valid"},
+                    {"id": "", "created": 4.0, "text": "invalid empty id"}
+                ]
+            }
+        });
+        assert!(sess.handle_event(&bad).is_err());
+        assert_eq!(sess.revision(), 1);
+        assert_eq!(sess.task_count(), 1);
+        assert!(sess.archive.tasks.contains_key(&7));
+        assert!(!sess.archive.tasks.contains_key(&99));
+        assert_eq!(sess.archive.files.len(), 1);
+        assert_eq!(sess.item_count(), 2);
+        assert!(!sess.archive.items.contains_key("3"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconnect_open_waits_briefly_for_closing_session_lock() {
+        let dir = temp_dir();
+        let s1 = TaskMemorySession::open(&dir, "reconn_wait").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(s1);
+        });
+        let s2 = TaskMemorySession::open(&dir, "reconn_wait").unwrap();
+        releaser.join().unwrap();
+        drop(s2);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1025,7 +1025,11 @@ impl CapturePipeline {
         rtc.configure_video(width, height);
 
         let fps_str = fps.max(1).to_string();
-        let gop_str = (fps.max(2) / 2).max(2).to_string(); // ~0.5s GOP (e.g. 4 frames @ 8fps)
+        // 2.0s GOP (e.g. 16 frames @ 8fps) + VBV-capped CRF avoids blasting 165 KB IDR bursts
+        // twice per second on static dense UIs (spreadsheets/IDEs), preventing UDP/RTX congestion
+        // that can starve WebRTC SCTP DataChannel & Opus audio over proxies. Instant PLI recovery
+        // remains active below via `take_keyframe_request()`.
+        let gop_str = (fps.max(2) * 2).clamp(8, 32).to_string();
         let size_str = format!("{}x{}", width, height);
         let mut child = Command::new(&ffmpeg)
             .args([
@@ -1068,7 +1072,13 @@ impl CapturePipeline {
                 "-tune",
                 "zerolatency",
                 "-preset",
-                "ultrafast",
+                "superfast",
+                "-crf",
+                "25",
+                "-maxrate",
+                "1800k",
+                "-bufsize",
+                "2400k",
                 "-x264-params",
                 "threads=1:aud=1:slices=1:repeat-headers=1:annexb=1:rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=0",
                 "-flush_packets",
