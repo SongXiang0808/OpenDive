@@ -75,6 +75,8 @@ pub struct SessionConfig {
     pub audio_file: Option<String>,
     /// Interactive floating-pill UI session (supports standby on empty prompt & multi-task steering).
     pub interactive: bool,
+    /// Enable official Skydive native Client-Side Task Memory protocol (`history` + `state_snapshot`).
+    pub task_memory_enabled: bool,
 }
 
 impl Default for SessionConfig {
@@ -101,6 +103,7 @@ impl Default for SessionConfig {
             lora_step_delay_ms: 650,
             audio_file: None,
             interactive: false,
+            task_memory_enabled: true,
         }
     }
 }
@@ -261,6 +264,13 @@ fn prepare_official_offer(
         &cfg.reasoning,
         Some(&ctx),
     );
+    if !cfg.task_memory_enabled {
+        logx::info(
+            "MEM",
+            "Native task memory disabled by settings (standing memory.md/preferences.md still active)",
+        );
+        return (payload, None);
+    }
     let mem_dir = data_dir.join("task_memory");
     let mem_key = task_memory::namespace_for_auth(codex_auth);
     match TaskMemorySession::open(&mem_dir, &mem_key) {
@@ -322,6 +332,52 @@ fn update_active_task_from_memory(active_task_running: &mut bool, res: &MemoryHa
     }) {
         *active_task_running = false;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_prepare_official_offer_respects_task_memory_toggle() {
+    let dir = std::env::temp_dir().join(format!(
+        "opendive_offer_mem_toggle_{}",
+        Uuid::new_v4().simple()
+    ));
+    let auth = auth::CodexAuth {
+        access_token: "test_token".to_string(),
+        account_id: Some("acct_toggle".to_string()),
+        plan_type: None,
+        exp_unix: None,
+        email: Some("tester@example.com".to_string()),
+    };
+
+    let mut cfg_off = SessionConfig::default();
+    cfg_off.task_memory_enabled = false;
+    let (payload_off, mem_off) = prepare_official_offer(
+        &auth,
+        &dir,
+        &cfg_off,
+        Some("Prefer brief replies."),
+        "v=0\r\n",
+    );
+    assert!(mem_off.is_none());
+    assert!(payload_off["session"].get("history").is_none());
+    assert!(payload_off["session"].get("state_snapshot").is_none());
+    assert!(payload_off["session"]["context"]
+        .as_str()
+        .is_some_and(|c| c.contains("Prefer brief replies.")));
+
+    let cfg_on = SessionConfig::default();
+    let (payload_on, mem_on) = prepare_official_offer(
+        &auth,
+        &dir,
+        &cfg_on,
+        Some("Prefer brief replies."),
+        "v=0\r\n",
+    );
+    assert!(mem_on.is_some());
+    assert!(payload_on["session"].get("history").is_some());
+    assert!(payload_on["session"].get("state_snapshot").is_some());
+    drop(mem_on);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]
@@ -2150,7 +2206,7 @@ pub async fn run_session(
                                 if ev_type.starts_with("memory.") {
                                     rec.record_event(
                                         "rtc.recv",
-                                        json!({ "type": ev_type, "memory_redacted": true }),
+                                        task_memory::summarize_memory_event(&v),
                                     );
                                 } else {
                                     rec.record_event("rtc.recv", v.clone());

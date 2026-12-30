@@ -62,6 +62,8 @@ pub struct AppSettings {
     pub show_annotations: bool,
     /// Allow screen annotations to remain visible in capture (`WDA_NONE`, matching official Skydive)
     pub annotations_in_capture: bool,
+    /// Enable official Skydive native Client-Side Task Memory protocol (Beta)
+    pub task_memory_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -91,6 +93,7 @@ impl Default for AppSettings {
             show_cua_cursor: true,
             show_annotations: true,
             annotations_in_capture: true,
+            task_memory_enabled: true,
         }
     }
 }

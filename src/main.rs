@@ -387,6 +387,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         lora_step_delay_ms: settings.lora_step_delay_ms,
         audio_file: args.audio_file,
         interactive: false,
+        task_memory_enabled: settings.task_memory_enabled,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

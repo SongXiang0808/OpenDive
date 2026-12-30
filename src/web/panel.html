@@ -779,6 +779,18 @@
       </div>
 
       <div class="card">
+        <h2>
+          <span>官方原生任务记忆协议 (Task Memory Beta)</span>
+          <div class="row" style="margin:0">
+            <button type="button" id="btn-tm-toggle" class="sm">切换开关</button>
+            <button type="button" id="btn-tm-reset" class="sm danger">重置原生任务归档（保留 memory.md）</button>
+          </div>
+        </h2>
+        <p class="card-desc">用于跨会话同步官方任务列表与历史记录。若云端 Beta 任务记忆出现卡死无响应，可单独关闭此协议或重置膨胀归档；本地 <code>memory.md</code> 与 <code>preferences.md</code> 仍会自动注入。</p>
+        <div id="tm-summary" class="code-strip">加载中…</div>
+      </div>
+
+      <div class="card">
         <h2>任务生命周期记录 (Tasks)</h2>
         <div id="tasks-list" class="mono">暂无任务记录</div>
       </div>
@@ -855,6 +867,7 @@
           <label class="check-row"><input id="set-cua-cursor" type="checkbox" checked> 显示远程点击波纹与 CUA 光标视觉反馈</label>
           <label class="check-row"><input id="set-show-ann" type="checkbox" checked> 启用全屏 DrawingScene / RasterInk 视觉标注叠加层</label>
           <label class="check-row"><input id="set-ann-capture" type="checkbox" checked> 允许标注叠加层进入推流画面（对齐官方 <code>WDA_NONE</code> 自检机制）</label>
+          <label class="check-row"><input id="set-task-memory" type="checkbox" checked> 启用官方原生任务记忆协议（<code>Task Memory Beta</code>；关闭后仍保留本地 <code>memory.md</code> / <code>preferences.md</code> 注入，可规避云端任务记忆卡死）</label>
           <div class="row"><button type="button" class="primary btn-save-all">保存全部配置</button></div>
         </div>
 
@@ -995,6 +1008,7 @@
     let currentAccounts = [];
     let currentVfsPath = null;
     let currentSettings = {};
+    let lastTaskMemorySummary = null;
     let fbRating = 'good';
     let pendingModalAction = null;
     let toastTimer = null;
@@ -1207,10 +1221,51 @@
         showToast('已删除文件');
       });
     });
+    function renderTaskMemory(tm, enabled) {
+      const box = $('tm-summary');
+      const btn = $('btn-tm-toggle');
+      const on = enabled !== false;
+      if (btn) btn.textContent = on ? '当前：已开启（点击关闭）' : '当前：已关闭（点击开启）';
+      if (!box) return;
+      const s = tm || {};
+      const kb = ((s.total_bytes || 0) / 1024).toFixed(1);
+      const status = on ? '已开启（下次重连/新会话生效）' : '已关闭（仅注入本地 memory.md / preferences.md）';
+      if (!s.archive_count) {
+        box.textContent = `状态：${status} · 本地暂无原生任务归档`;
+        return;
+      }
+      box.textContent = `状态：${status} · rev=${s.max_revision || 0} · ${s.total_tasks || 0} 个任务（${s.pending_tasks || 0} 个进行中/排队）· ${s.total_items || 0} 条记录 · ${kb} KB`;
+    }
+
+    $('btn-tm-toggle').addEventListener('click', async () => {
+      $('set-task-memory').checked = !(currentSettings.task_memory_enabled !== false);
+      await saveSettings();
+    });
+
+    $('btn-tm-reset').addEventListener('click', () => {
+      openConfirm(
+        '重置原生任务记忆归档？',
+        '仅清空 OpenAI 原生 Task Memory Beta 加密归档（task_memory/*.json），保留你的 memory.md、preferences.md 与手写笔记。请先停止正在运行的会话。',
+        '确认重置归档',
+        async () => {
+          const res = await api('/api/task-memory/reset', { method: 'POST', body: '{}' });
+          lastTaskMemorySummary = res.task_memory || null;
+          renderTaskMemory(lastTaskMemorySummary, currentSettings.task_memory_enabled);
+          if (res.locked) {
+            showToast('当前会话正在占用归档锁，请先停止会话后再点击重置');
+          } else {
+            showToast(`已重置 ${res.removed || 0} 份原生任务记忆归档（memory.md 已保留）`);
+          }
+        }
+      );
+    });
+
     $('btn-vfs-reset').addEventListener('click', () => {
-      openConfirm('🛡️ 高危操作确认 · 清空全部记忆', '将清空 memory.md 及所有 task*/notes.md 任务笔记（保留 preferences.md），无法撤销。', '确认清空记忆', async () => {
+      openConfirm('🛡️ 高危操作确认 · 清空全部记忆', '将清空 memory.md、所有 task*/notes.md 任务笔记及原生任务归档（保留 preferences.md），无法撤销。', '确认清空记忆', async () => {
         const res = await api('/api/vfs/reset-memory', { method: 'POST', body: '{}' });
         renderVfs(res.vfs_files, res.tasks);
+        lastTaskMemorySummary = res.task_memory || null;
+        renderTaskMemory(lastTaskMemorySummary, currentSettings.task_memory_enabled);
         showToast('记忆已重置');
       });
     });
@@ -1325,6 +1380,7 @@
       $('set-cua-cursor').checked = s.show_cua_cursor !== false;
       $('set-show-ann').checked = s.show_annotations !== false;
       $('set-ann-capture').checked = s.annotations_in_capture !== false;
+      $('set-task-memory').checked = s.task_memory_enabled !== false;
       const spMap = { high_risk: '高危弹窗审核', strict: '严格全量审核', server_only: '仅服务端确认' };
       $('kpi-safety').textContent = spMap[s.safety_policy] || s.safety_policy;
     }
@@ -1354,11 +1410,13 @@
         show_cua_cursor: $('set-cua-cursor').checked,
         show_annotations: $('set-show-ann').checked,
         annotations_in_capture: $('set-ann-capture').checked,
+        task_memory_enabled: $('set-task-memory').checked,
         panel_port: currentSettings.panel_port || 17891,
       };
       try {
         const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
         applySettingsToForm(res.settings);
+        renderTaskMemory(lastTaskMemorySummary, res.settings.task_memory_enabled);
         showToast('✓ 配置已保存并实时同步至悬浮窗');
       } catch (e) { showToast('保存失败: ' + e.message); }
     }
@@ -1505,6 +1563,8 @@
         renderAuditHistory(d.audit_history);
         renderAccounts(d.accounts);
         renderVfs(d.vfs_files, d.tasks);
+        lastTaskMemorySummary = d.task_memory || null;
+        renderTaskMemory(lastTaskMemorySummary, d.settings?.task_memory_enabled);
         renderCanvasesAndAnn(d.canvases, d.annotations);
         renderFeedbackAndSessions(d.recent_sessions, d.feedback);
         if (updateForm) applySettingsToForm(d.settings);

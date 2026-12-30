@@ -69,6 +69,130 @@ pub struct MemoryHandleResult {
     pub task_deltas: Vec<TaskMirrorDelta>,
 }
 
+/// Non-secret summary of native task-memory archives on disk (safe for UI/API inspection).
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct TaskMemorySummary {
+    pub archive_count: usize,
+    pub total_tasks: usize,
+    pub pending_tasks: usize,
+    pub total_items: usize,
+    pub max_revision: u64,
+    pub total_bytes: u64,
+}
+
+/// Inspects all native task-memory archives in `dir` without exposing sealed/encrypted fields.
+pub fn inspect_all(dir: &Path) -> TaskMemorySummary {
+    let mut summary = TaskMemorySummary::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return summary;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(key) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if validate_key(key).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        summary.archive_count += 1;
+        summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
+        if meta.len() as usize <= MAX_STORE_BYTES {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(arch) = serde_json::from_slice::<Archive>(&bytes) {
+                    summary.total_tasks += arch.tasks.len();
+                    summary.pending_tasks += arch
+                        .tasks
+                        .values()
+                        .filter(|t| matches!(t["state"].as_str(), Some("active" | "queued")))
+                        .count();
+                    summary.total_items += arch.items.len();
+                    summary.max_revision = summary.max_revision.max(arch.revision);
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// Produces a strictly non-secret structural metadata summary of an incoming `memory.*` event
+/// for debug recording (`events.jsonl`). Never includes `ciphertext`, prompts, titles, or file data.
+pub fn summarize_memory_event(event: &Value) -> Value {
+    let ev_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let arr_len = |obj: &Value, key: &str| -> usize {
+        obj.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    match ev_type {
+        "memory.update" => {
+            let u = &event["update"];
+            let item_types: Vec<&str> = u
+                .get("upsert_items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| it.get("type").and_then(|t| t.as_str()))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 32
+                                && s.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                        })
+                        .take(32)
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "type": "memory.update",
+                "memory_redacted": true,
+                "base_revision": u.get("base_revision").and_then(|v| v.as_u64()),
+                "upsert_tasks": arr_len(u, "upsert_tasks"),
+                "delete_tasks": arr_len(u, "delete_task_ids"),
+                "upsert_files": arr_len(u, "upsert_files"),
+                "delete_files": arr_len(u, "delete_file_ids"),
+                "upsert_items": arr_len(u, "upsert_items"),
+                "delete_items": arr_len(u, "delete_item_ids"),
+                "item_types": item_types,
+                "has_attachments": u.get("attachments").is_some_and(|a| !a.is_null()),
+                "has_origin_event_id": u.get("origin_event_id").is_some_and(|x| !x.is_null()),
+                "last_item_sequence": u.get("last_item_sequence").and_then(|v| v.as_u64()),
+            })
+        }
+        "memory.update.chunk" => {
+            let c = &event["chunk"];
+            json!({
+                "type": "memory.update.chunk",
+                "memory_redacted": true,
+                "index": c.get("index").and_then(|v| v.as_u64()),
+                "count": c.get("count").and_then(|v| v.as_u64()),
+            })
+        }
+        "memory.history.request" => json!({
+            "type": "memory.history.request",
+            "memory_redacted": true,
+            "origin_revision": event.get("origin_revision").and_then(|v| v.as_u64()),
+            "page_index": event.get("page_index").and_then(|v| v.as_u64()),
+            "stream": event.get("stream").and_then(|v| v.as_str()),
+        }),
+        "memory.attachment.request" => json!({
+            "type": "memory.attachment.request",
+            "memory_redacted": true,
+            "has_transfer_id": event.get("transfer_id").and_then(|v| v.as_str()).is_some(),
+        }),
+        _ => json!({ "type": ev_type, "memory_redacted": true }),
+    }
+}
+
 /// Deletes all unlocked native task-memory archives in `dir` (used when the user resets memory).
 /// Active sessions hold an exclusive lock on their `<key>.lock` file and are left untouched.
 pub fn reset_all(dir: &Path) -> Result<usize, String> {
@@ -858,7 +982,7 @@ impl TaskMemorySession {
             let ta = a["created"].as_f64().unwrap_or(0.0);
             let tb = b["created"].as_f64().unwrap_or(0.0);
             tb.total_cmp(&ta)
-                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+                .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
         });
         let start = (page as usize * PAGE_ITEMS).min(items.len());
         let end = (start + PAGE_ITEMS).min(items.len());
@@ -1637,6 +1761,81 @@ mod tests {
         let s2 = TaskMemorySession::open(&dir, "reconn_wait").unwrap();
         releaser.join().unwrap();
         drop(s2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_page_orders_created_desc_id_desc_matching_official_skydive() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "order_test").unwrap();
+        sess.handle_event(&json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 0,
+                "update_id": "upd_order",
+                "upsert_items": [
+                    {"id": "item000001", "created": 100.0, "type": "reasoning"},
+                    {"id": "item000003", "created": 100.0, "type": "command_result"},
+                    {"id": "item000002", "created": 100.0, "type": "command"},
+                    {"id": "item000000", "created": 99.0, "type": "message"}
+                ]
+            }
+        }))
+        .unwrap();
+        let res = sess.handle_event(&history_req(1, 0, "gzip-binary-v1")).unwrap();
+        let items = unpack_binary_pages(&res.outbound, 1, 0);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|v| v["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, vec!["item000003", "item000002", "item000001", "item000000"]);
+        drop(sess);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspect_all_and_summarize_memory_event_never_leak_secrets() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "inspect_test").unwrap();
+        let upd = json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 0,
+                "update_id": "upd_secret",
+                "origin_event_id": "evt_123",
+                "last_item_sequence": 42,
+                "upsert_tasks": [
+                    {"id": 1, "title": "PRIVATE_TITLE_SECRET", "state": "active"},
+                    {"id": 2, "title": "OTHER_SECRET", "state": "done"}
+                ],
+                "upsert_files": [{"id": "f1", "ciphertext": "SUPER_SECRET_BLOB"}],
+                "upsert_items": [
+                    {"id": "i1", "created": 1.0, "type": "reasoning", "ciphertext": "SEALED_BODY"},
+                    {"id": "i2", "created": 2.0, "type": "command_result", "text": "USER_SECRET"}
+                ]
+            }
+        });
+        let summary_ev = summarize_memory_event(&upd);
+        let raw_ev = summary_ev.to_string();
+        assert!(!raw_ev.contains("SECRET"));
+        assert!(!raw_ev.contains("SEALED_BODY"));
+        assert_eq!(summary_ev["base_revision"], 0);
+        assert_eq!(summary_ev["upsert_tasks"], 2);
+        assert_eq!(summary_ev["upsert_files"], 1);
+        assert_eq!(summary_ev["upsert_items"], 2);
+        assert_eq!(summary_ev["item_types"], json!(["reasoning", "command_result"]));
+        assert_eq!(summary_ev["has_origin_event_id"], true);
+        assert_eq!(summary_ev["last_item_sequence"], 42);
+
+        sess.handle_event(&upd).unwrap();
+        let disk_summary = inspect_all(&dir);
+        assert_eq!(disk_summary.archive_count, 1);
+        assert_eq!(disk_summary.total_tasks, 2);
+        assert_eq!(disk_summary.pending_tasks, 1);
+        assert_eq!(disk_summary.total_items, 2);
+        assert_eq!(disk_summary.max_revision, 1);
+        assert!(disk_summary.total_bytes > 0);
+        drop(sess);
         let _ = fs::remove_dir_all(dir);
     }
 }

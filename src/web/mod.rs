@@ -397,6 +397,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             .await;
         }
         ("GET", "/api/overview") => {
+            let task_memory_dir = state.store.lock().unwrap().data_dir().join("task_memory");
+            let task_memory = crate::core::task_memory::inspect_all(&task_memory_dir);
             let payload = {
                 let store = state.store.lock().unwrap();
                 let live = state.live.lock().unwrap().clone();
@@ -412,6 +414,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                     "audit_history": state.reviews.list_history(),
                     "vfs_files": vfs.list_files(None),
                     "tasks": vfs.list_tasks(),
+                    "task_memory": task_memory,
                     "working_title": vfs.working_title(),
                     "recent_sessions": vfs.recent_sessions(),
                     "feedback": vfs.list_feedback(),
@@ -501,13 +504,40 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         },
         ("POST", "/api/vfs/reset-memory") => {
             let res = state.vfs.lock().unwrap().reset_memory();
+            let mem_dir = state.store.lock().unwrap().data_dir().join("task_memory");
+            let task_memory = crate::core::task_memory::inspect_all(&mem_dir);
             match res {
                 Ok(_) => {
                     let payload = {
                         let vfs = state.vfs.lock().unwrap();
-                        json!({ "reset": true, "vfs_files": vfs.list_files(None), "tasks": vfs.list_tasks() })
+                        json!({
+                            "reset": true,
+                            "vfs_files": vfs.list_files(None),
+                            "tasks": vfs.list_tasks(),
+                            "task_memory": task_memory,
+                        })
                     };
                     write_json(&mut stream, 200, &payload).await;
+                }
+                Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
+            }
+        }
+        ("POST", "/api/task-memory/reset") => {
+            let mem_dir = state.store.lock().unwrap().data_dir().join("task_memory");
+            match crate::core::task_memory::reset_all(&mem_dir) {
+                Ok(removed) => {
+                    let task_memory = crate::core::task_memory::inspect_all(&mem_dir);
+                    let locked = removed == 0 && task_memory.archive_count > 0;
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "removed": removed,
+                            "locked": locked,
+                            "task_memory": task_memory,
+                        }),
+                    )
+                    .await;
                 }
                 Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
             }

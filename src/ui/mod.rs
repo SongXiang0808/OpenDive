@@ -190,6 +190,7 @@ const CMD_TEST_AUDIT: usize = 134;
 const CMD_OPEN_FEEDBACK: usize = 135;
 const CMD_OPEN_PANEL: usize = 136;
 const CMD_OPEN_LOGS: usize = 137;
+const CMD_TOGGLE_TASK_MEMORY: usize = 138;
 const CMD_QUIT: usize = 199;
 
 #[derive(Clone, Debug)]
@@ -549,6 +550,25 @@ impl AppState {
         self.render();
     }
 
+    fn toggle_task_memory(&mut self) {
+        let mut next_val = true;
+        if let Ok(mut store) = self.shared.store.lock() {
+            let mut s = store.settings();
+            s.task_memory_enabled = !s.task_memory_enabled;
+            next_val = s.task_memory_enabled;
+            let _ = store.update_settings(s);
+        }
+        logx::info(
+            "UI",
+            &format!(
+                "Native task memory (Beta) toggled -> {} (applies on next session/reconnect)",
+                if next_val { "ON" } else { "OFF" }
+            ),
+        );
+        self.dirty = true;
+        self.render();
+    }
+
     fn trigger_preview_audit(&self) {
         let review = build_preview_audit_review();
         let _ = self.shared.reviews.post_async_review(review);
@@ -585,6 +605,7 @@ impl AppState {
             add(CMD_THEME_AUTO, "外观主题: 跟随 Windows 系统", settings.theme == "auto");
             sep();
             add(CMD_OPEN_NOTES, "任务笔记与 VFS 记忆 (Task Notes)…", false);
+            add(CMD_TOGGLE_TASK_MEMORY, "原生任务记忆协议 (Task Memory Beta)", settings.task_memory_enabled);
             add(CMD_OPEN_CANVAS, "打开协作画布 (Skydive Canvas)…", false);
             add(CMD_CLEAR_ANNOTATIONS, "清除全部屏幕标注 (Clear Annotations)", false);
             add(CMD_TEST_AUDIT, "预览高危操作审核弹窗…", false);
@@ -619,6 +640,7 @@ impl AppState {
                 CMD_THEME_LIGHT => self.set_theme_setting("light"),
                 CMD_THEME_AUTO => self.set_theme_setting("auto"),
                 CMD_OPEN_NOTES => popups::open_task_notes_window(self.shared.clone()),
+                CMD_TOGGLE_TASK_MEMORY => self.toggle_task_memory(),
                 CMD_OPEN_CANVAS => {
                     canvas::canvas_manager().open_or_update(None, Some("Skydive Canvas"), 620, 440, None);
                 }
@@ -687,6 +709,7 @@ impl AppState {
             lora_step_delay_ms: settings.lora_step_delay_ms,
             audio_file: None,
             interactive: true,
+            task_memory_enabled: settings.task_memory_enabled,
         };
 
         self.session = Some(SessionHandle {
