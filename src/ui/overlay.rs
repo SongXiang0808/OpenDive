@@ -79,6 +79,7 @@ pub enum DrawPrimitive {
         points: Vec<(f32, f32)>,
         stroke: (u8, u8, u8, f32),
         width: f32,
+        arrowhead: bool,
     },
     Platter {
         id: Option<String>,
@@ -184,12 +185,14 @@ impl DrawPrimitive {
                 points,
                 stroke,
                 width,
+                arrowhead,
                 ..
             } => Self::Polyline {
                 id: None,
                 points: points.iter().map(|&(x, y)| (x + dx, y + dy)).collect(),
                 stroke: *stroke,
                 width: *width,
+                arrowhead: *arrowhead,
             },
             Self::Rect {
                 x1,
@@ -384,6 +387,16 @@ struct OverlayDragState {
     moved_dist: f32,
 }
 
+#[derive(Clone, Debug)]
+struct CuaCursorState {
+    screen_x: f32,
+    screen_y: f32,
+    tilt_deg: f32,
+    last_updated: Instant,
+    last_click_at: Option<Instant>,
+    pressing: bool,
+}
+
 #[derive(Default)]
 struct OverlayScene {
     enabled: bool,
@@ -396,6 +409,8 @@ struct OverlayScene {
     bg_pen_down: Option<((u8, u8, u8, f32), f32)>,
     /// Brief visual lasso outline for `selection`.
     selection_poly: Option<(Vec<(f32, f32)>, Instant)>,
+    /// Bounding box of the current `selection` (lasso + matched primitives) for 2-step move detection.
+    selection_bbox: Option<(f32, f32, f32, f32)>,
     selected_indices: Vec<usize>,
     clipboard: (Vec<DrawPrimitive>, (f32, f32)),
     primitives: Vec<DrawPrimitive>,
@@ -412,7 +427,7 @@ struct OverlayScene {
     confirm_ring: Option<ConfirmTargetRing>,
     ripples: Vec<ClickRipple>,
     cursor_angle_deg: f32,
-    cursor_pos: Option<(f32, f32, Instant)>,
+    cua_cursor: Option<CuaCursorState>,
     revision: u64,
 }
 
@@ -423,12 +438,11 @@ impl OverlayScene {
             .is_some_and(|(_, ts)| ts.elapsed() < Duration::from_millis(1600))
     }
 
-    fn has_rotated_cursor(&self) -> bool {
+    fn has_active_cua_cursor(&self) -> bool {
         self.show_cua_effects
-            && self.cursor_angle_deg.abs() > 0.5
-            && self
-                .cursor_pos
-                .is_some_and(|(_, _, t)| t.elapsed() < Duration::from_secs(3))
+            && self.cua_cursor.as_ref().is_some_and(|c| {
+                c.pressing || c.last_updated.elapsed() < Duration::from_millis(2350)
+            })
     }
 
     fn is_empty(&self) -> bool {
@@ -436,7 +450,25 @@ impl OverlayScene {
             && self.confirm_ring.is_none()
             && self.ripples.is_empty()
             && !self.has_active_selection_visual()
-            && !self.has_rotated_cursor()
+            && !self.has_active_cua_cursor()
+    }
+
+    fn selection_contains_point(&self, px: f32, py: f32, margin: f32) -> bool {
+        if let Some((x0, y0, x1, y1)) = self.selection_bbox {
+            if px >= x0 - margin && px <= x1 + margin && py >= y0 - margin && py <= y1 + margin {
+                return true;
+            }
+        }
+        for &idx in &self.selected_indices {
+            if let Some(p) = self.primitives.get(idx) {
+                let (x0, y0, x1, y1) = p.bounds();
+                if px >= x0 - margin && px <= x1 + margin && py >= y0 - margin && py <= y1 + margin
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn has_labels(&self) -> bool {
@@ -472,8 +504,8 @@ impl OverlayScene {
                 .map(|t| now.saturating_duration_since(*t).as_secs_f32())
                 .unwrap_or(10.0);
             match p {
-                DrawPrimitive::Label { text, .. } => age < label_reveal_duration_s(text) + 0.08,
-                _ => age < 0.38,
+                DrawPrimitive::Label { text, .. } => age < label_reveal_duration_s(text) + 0.30,
+                _ => age < 0.40,
             }
         })
     }
@@ -792,6 +824,7 @@ impl OverlayScene {
                     points,
                     stroke,
                     width,
+                    arrowhead,
                 } => {
                     let threshold = radius + width * 0.5;
                     let pieces = split_polyline_outside_eraser(&points, eraser_pts, threshold);
@@ -801,17 +834,20 @@ impl OverlayScene {
                             points,
                             stroke,
                             width,
+                            arrowhead,
                         });
                         next_times.push(ts);
                         next_uids.push(uid);
                     } else {
                         changed = true;
-                        for seg in pieces {
+                        let total = pieces.len();
+                        for (pi, seg) in pieces.into_iter().enumerate() {
                             next.push(DrawPrimitive::Polyline {
                                 id: None,
                                 points: seg,
                                 stroke,
                                 width,
+                                arrowhead: arrowhead && pi + 1 == total,
                             });
                             next_times.push(ts);
                             let nu = self.alloc_uid();
@@ -896,6 +932,57 @@ impl OverlayController {
         }
     }
 
+    /// Updates the branded Skydive CUA pointer overlay position/press state during AI desktop control.
+    pub fn update_cua_cursor(
+        self: &Arc<Self>,
+        screen_x: i32,
+        screen_y: i32,
+        pressing: Option<bool>,
+        clicked: bool,
+    ) {
+        let should_run = self
+            .scene
+            .lock()
+            .map(|s| s.enabled && s.show_cua_effects)
+            .unwrap_or(false);
+        if !should_run {
+            return;
+        }
+        self.ensure_started();
+        let now = Instant::now();
+        let sx = screen_x as f32;
+        let sy = screen_y as f32;
+        if let Ok(mut s) = self.scene.lock() {
+            let prev = s.cua_cursor.take();
+            let (tilt_deg, prev_pressing, prev_click) = if let Some(p) = prev {
+                let dx = sx - p.screen_x;
+                let target_tilt = (dx * 0.35).clamp(-9.0, 9.0);
+                let smoothed = p.tilt_deg * 0.65 + target_tilt * 0.35;
+                (smoothed, p.pressing, p.last_click_at)
+            } else {
+                (0.0, false, None)
+            };
+            s.cua_cursor = Some(CuaCursorState {
+                screen_x: sx,
+                screen_y: sy,
+                tilt_deg,
+                last_updated: now,
+                last_click_at: if clicked { Some(now) } else { prev_click },
+                pressing: pressing.unwrap_or(prev_pressing),
+            });
+            s.revision = s.revision.wrapping_add(1);
+        }
+    }
+
+    /// Immediately hides the branded AI CUA pointer (e.g., on human takeover or session stop).
+    pub fn clear_cua_cursor(&self) {
+        if let Ok(mut s) = self.scene.lock() {
+            if s.cua_cursor.take().is_some() {
+                s.revision = s.revision.wrapping_add(1);
+            }
+        }
+    }
+
     pub fn trigger_click_ripple(self: &Arc<Self>, screen_x: i32, screen_y: i32, button: &str) {
         let should_run = self
             .scene
@@ -911,14 +998,23 @@ impl OverlayController {
             "middle" => (175, 82, 222),
             _ => (146, 199, 249),
         };
+        let now = Instant::now();
         if let Ok(mut s) = self.scene.lock() {
             s.ripples.push(ClickRipple {
                 screen_x: screen_x as f32,
                 screen_y: screen_y as f32,
-                started: Instant::now(),
+                started: now,
                 color: col,
             });
-            s.cursor_pos = Some((screen_x as f32, screen_y as f32, Instant::now()));
+            let tilt = s.cua_cursor.as_ref().map(|c| c.tilt_deg).unwrap_or(0.0);
+            s.cua_cursor = Some(CuaCursorState {
+                screen_x: screen_x as f32,
+                screen_y: screen_y as f32,
+                tilt_deg: tilt,
+                last_updated: now,
+                last_click_at: Some(now),
+                pressing: false,
+            });
             if s.ripples.len() > 16 {
                 s.ripples.remove(0);
             }
@@ -942,6 +1038,7 @@ impl OverlayController {
             s.bg_pen_pos = None;
             s.bg_pen_down = None;
             s.selection_poly = None;
+            s.selection_bbox = None;
             s.selected_indices.clear();
             s.primitives.clear();
             s.primitive_times.clear();
@@ -1349,8 +1446,15 @@ impl OverlayController {
                         .into_iter()
                         .map(|(x, y)| (sx(x), sy(y)))
                         .collect();
+                    let mut resample_labels: Vec<(Vec<u64>, (f32, f32, f32, f32))> = Vec::new();
                     if let Ok(mut s) = self.scene.lock() {
                         match gesture.as_str() {
+                            "clear" | "deselect" => {
+                                s.selected_indices.clear();
+                                s.selection_poly = None;
+                                s.selection_bbox = None;
+                                s.revision = s.revision.wrapping_add(1);
+                            }
                             "copy" => {
                                 let picked: Vec<DrawPrimitive> = s
                                     .selected_indices
@@ -1397,6 +1501,7 @@ impl OverlayController {
                                     });
                                     s.selected_indices.clear();
                                     s.selection_poly = None;
+                                    s.selection_bbox = None;
                                     s.hovered_uid = None;
                                     s.selected_uid = None;
                                     s.revision = s.revision.wrapping_add(1);
@@ -1415,18 +1520,119 @@ impl OverlayController {
                             }
                             _ => {
                                 if pts.len() >= 2 {
-                                    let (rx0, ry0, rx1, ry1) = points_bbox(&pts);
-                                    let mut chosen = Vec::new();
-                                    for (i, prim) in s.primitives.iter().enumerate() {
-                                        let (px0, py0, px1, py1) = prim.bounds();
-                                        if px0 <= rx1 && px1 >= rx0 && py0 <= ry1 && py1 >= ry0 {
-                                            chosen.push(i);
+                                    let start = pts[0];
+                                    let end = *pts.last().unwrap();
+                                    let move_dist = (end.0 - start.0).hypot(end.1 - start.1);
+                                    let is_closed_loop = pts.len() >= 4 && move_dist <= 28.0;
+                                    let starts_in_sel =
+                                        s.selection_contains_point(start.0, start.1, 44.0);
+                                    let is_move_gesture = !s.selected_indices.is_empty()
+                                        && (gesture == "move"
+                                            || gesture == "drag"
+                                            || (!is_closed_loop
+                                                && starts_in_sel
+                                                && move_dist >= 4.0));
+
+                                    if is_move_gesture {
+                                        // Official Skydive 2-step selection drag-move:
+                                        // 1) Closed lasso `selection [p0,p1,p2,p3,p0]` selects annotations
+                                        // 2) Open drag `selection [start_inside, dest]` translates them!
+                                        let dx = end.0 - start.0;
+                                        let dy = end.1 - start.1;
+                                        let now = Instant::now();
+                                        s.ensure_parallel_vecs(now);
+                                        let moved_uids: Vec<u64> = s
+                                            .selected_indices
+                                            .iter()
+                                            .filter_map(|&idx| s.primitive_uids.get(idx).copied())
+                                            .collect();
+                                        if s.translate_uids(&moved_uids, dx, dy) {
+                                            if let Some((bx0, by0, bx1, by1)) = s.selection_bbox {
+                                                s.selection_bbox =
+                                                    Some((bx0 + dx, by0 + dy, bx1 + dx, by1 + dy));
+                                            }
+                                            if let Some((ref mut poly, ref mut ts)) =
+                                                s.selection_poly
+                                            {
+                                                for pt in poly.iter_mut() {
+                                                    pt.0 += dx;
+                                                    pt.1 += dy;
+                                                }
+                                                *ts = now;
+                                            }
+                                            for t in &s.hit_targets {
+                                                if t.is_label_card
+                                                    && !t.has_explicit_bg
+                                                    && t.uids
+                                                        .iter()
+                                                        .any(|u| moved_uids.contains(u))
+                                                {
+                                                    resample_labels
+                                                        .push((t.uids.clone(), t.rect));
+                                                }
+                                            }
                                         }
+                                    } else {
+                                        let now = Instant::now();
+                                        s.ensure_parallel_vecs(now);
+                                        let (rx0, ry0, rx1, ry1) = points_bbox(&pts);
+                                        let mut chosen_set = Vec::new();
+                                        let mut sel_x0 = rx0;
+                                        let mut sel_y0 = ry0;
+                                        let mut sel_x1 = rx1;
+                                        let mut sel_y1 = ry1;
+                                        for (i, prim) in s.primitives.iter().enumerate() {
+                                            let uid = s.primitive_uids[i];
+                                            let (px0, py0, px1, py1) = s
+                                                .hit_targets
+                                                .iter()
+                                                .find(|t| t.uids.contains(&uid))
+                                                .map(|t| {
+                                                    (
+                                                        t.rect.0,
+                                                        t.rect.1,
+                                                        t.rect.0 + t.rect.2,
+                                                        t.rect.1 + t.rect.3,
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| prim.bounds());
+                                            if px0 <= rx1 + 4.0
+                                                && px1 >= rx0 - 4.0
+                                                && py0 <= ry1 + 4.0
+                                                && py1 >= ry0 - 4.0
+                                            {
+                                                chosen_set.push(i);
+                                                sel_x0 = sel_x0.min(px0);
+                                                sel_y0 = sel_y0.min(py0);
+                                                sel_x1 = sel_x1.max(px1);
+                                                sel_y1 = sel_y1.max(py1);
+                                            }
+                                        }
+                                        s.selected_indices = chosen_set;
+                                        s.selection_bbox =
+                                            Some((sel_x0, sel_y0, sel_x1, sel_y1));
+                                        s.selection_poly = Some((pts, now));
+                                        s.revision = s.revision.wrapping_add(1);
                                     }
-                                    s.selected_indices = chosen;
-                                    s.selection_poly = Some((pts, Instant::now()));
-                                    s.revision = s.revision.wrapping_add(1);
                                 }
+                            }
+                        }
+                    }
+                    if self.thread_started.load(Ordering::Acquire) {
+                        for (uids, (rx, ry, rw, rh)) in resample_labels {
+                            let sample_y = if ry > 28.0 {
+                                (ry - 18.0) as i32
+                            } else {
+                                (ry + rh + 8.0) as i32
+                            };
+                            let sampled = win32::sample_screen_region_rgb(
+                                rx as i32,
+                                sample_y,
+                                (rw as i32).clamp(48, 420),
+                                14,
+                            );
+                            if let Ok(mut s) = self.scene.lock() {
+                                s.update_label_sampled_bg(&uids, sampled);
                             }
                         }
                     }
@@ -1527,11 +1733,20 @@ impl OverlayController {
                         pts
                     };
                     if let Ok(mut s) = self.scene.lock() {
+                        let is_arrow = tool == "arrow"
+                            || (stroke_pts.len() == 2
+                                && should_render_pen_as_arrow(
+                                    stroke_pts[0],
+                                    stroke_pts[1],
+                                    &s.primitives,
+                                    &s.hit_targets,
+                                ));
                         s.upsert(DrawPrimitive::Polyline {
                             id,
                             points: stroke_pts,
                             stroke: col,
                             width: width.clamp(1.5, 40.0),
+                            arrowhead: is_arrow,
                         });
                     }
                 }
@@ -1667,7 +1882,7 @@ impl OverlayController {
                     }
                 }
             }
-            "line" | "polyline" => {
+            "line" | "polyline" | "arrow" => {
                 let mut pts = parse_points_array(cmd.get("points"));
                 if pts.len() < 2 {
                     if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
@@ -1696,6 +1911,7 @@ impl OverlayController {
                             points: mapped,
                             stroke,
                             width: width.clamp(1.5, 24.0),
+                            arrowhead: ctype == "arrow",
                         });
                     }
                 }
@@ -1926,6 +2142,103 @@ fn label_reveal_duration_s(text: &str) -> f32 {
         (22.0 + (total - 14) as f32 * 0.95).clamp(22.0, 58.0)
     };
     (total as f32 / rate).clamp(0.12, 1.05)
+}
+
+/// Trailing circular ink dot (`●`) shown right behind the active character during per-char
+/// text reveal, with gentle breathing pulse and smooth 260ms fade-out once typing completes.
+fn label_typing_dot_state(text: &str, age_s: f32) -> Option<(f32, f32)> {
+    if text.is_empty() || age_s < 0.0 {
+        return None;
+    }
+    let dur = label_reveal_duration_s(text);
+    let fade_s = 0.26f32;
+    if age_s < dur {
+        let pulse = 0.92 + 0.11 * (age_s * 14.0).sin().abs();
+        Some((0.92, pulse))
+    } else if age_s < dur + fade_s {
+        let t = ((age_s - dur) / fade_s).clamp(0.0, 1.0);
+        let ease = 1.0 - t * t;
+        Some((0.92 * ease, 0.55 + 0.45 * ease))
+    } else {
+        None
+    }
+}
+
+/// Decides whether a 2-point `computer.ink` `pen` stroke represents a directional callout/pointer
+/// arrow (pointing from a label or angled toward a UI target) vs a plain horizontal underline.
+fn should_render_pen_as_arrow(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    primitives: &[DrawPrimitive],
+    hit_targets: &[HitTarget],
+) -> bool {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len = dx.hypot(dy);
+    if len < 20.0 {
+        return false;
+    }
+    // Angled or vertical 2-point strokes are unmistakable directional pointers/arrows.
+    if dy.abs() > len * 0.16 {
+        return true;
+    }
+    // Even nearly horizontal 2-point strokes starting right beside a label card are callout arrows.
+    let near_rect = |r: (f32, f32, f32, f32)| -> bool {
+        let margin = 105.0f32;
+        p0.0 >= r.0 - margin
+            && p0.0 <= r.0 + r.2 + margin
+            && p0.1 >= r.1 - margin
+            && p0.1 <= r.1 + r.3 + margin
+    };
+    if hit_targets
+        .iter()
+        .any(|t| t.is_label_card && near_rect(t.rect))
+    {
+        return true;
+    }
+    primitives.iter().any(|p| {
+        if matches!(p, DrawPrimitive::Label { .. }) {
+            let (x0, y0, x1, y1) = p.bounds();
+            near_rect((x0, y0, x1 - x0, y1 - y0))
+        } else {
+            false
+        }
+    })
+}
+
+fn compute_cua_cursor_draw_params(
+    c: &CuaCursorState,
+    explicit_angle_deg: f32,
+) -> Option<(f32, f32, f32, f32, f32, bool)> {
+    let age = c.last_updated.elapsed().as_secs_f32();
+    if !c.pressing && age >= 2.35 {
+        return None;
+    }
+    let alpha = if c.pressing || age <= 1.80 {
+        1.0
+    } else {
+        let t = ((age - 1.80) / 0.55).clamp(0.0, 1.0);
+        (1.0 - t) * (1.0 - t)
+    };
+    let press_scale = if c.pressing {
+        0.88
+    } else if let Some(ct) = c.last_click_at {
+        let ca = ct.elapsed().as_secs_f32();
+        if ca < 0.22 {
+            let t = (ca / 0.22).clamp(0.0, 1.0);
+            0.88 + 0.12 * (1.0 - (1.0 - t).powi(3))
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let angle = if explicit_angle_deg.abs() > 0.5 {
+        explicit_angle_deg
+    } else {
+        c.tilt_deg
+    };
+    Some((c.screen_x, c.screen_y, angle, alpha, press_scale, c.pressing))
 }
 
 /// Returns the character-by-character revealed UTF-8 slice of `text` at `age_s`.
@@ -2505,9 +2818,9 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 s.ensure_parallel_vecs(now);
                 s.ripples
                     .retain(|r| r.started.elapsed() < Duration::from_millis(320));
-                if let Some((_, _, ts)) = s.cursor_pos {
-                    if ts.elapsed() > Duration::from_secs(3) {
-                        s.cursor_pos = None;
+                if let Some(ref cur) = s.cua_cursor {
+                    if !cur.pressing && cur.last_updated.elapsed() >= Duration::from_millis(2350) {
+                        s.cua_cursor = None;
                         s.revision = s.revision.wrapping_add(1);
                     }
                 }
@@ -2518,11 +2831,18 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                     s.selection_poly = None;
                     s.revision = s.revision.wrapping_add(1);
                 }
+                let cursor_animating = s.show_cua_effects
+                    && s.cua_cursor.as_ref().is_some_and(|c| {
+                        c.last_updated.elapsed() >= Duration::from_millis(1750)
+                            || c.last_click_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(240))
+                    });
                 let dragging = s.drag_state.is_some();
                 let animating = !s.ripples.is_empty()
                     || s.confirm_ring.is_some()
                     || s.has_active_selection_visual()
-                    || s.has_active_primitive_animation();
+                    || s.has_active_primitive_animation()
+                    || cursor_animating;
                 let empty = !s.enabled || s.is_empty();
                 let need_draw = !empty && (animating || dragging || s.revision != last_rev);
                 let in_cap = s.in_capture;
@@ -2545,6 +2865,13 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                             (uid, p.clone(), age)
                         })
                         .collect();
+                    let cua_draw = if s.has_active_cua_cursor() {
+                        s.cua_cursor
+                            .as_ref()
+                            .and_then(|c| compute_cua_cursor_draw_params(c, s.cursor_angle_deg))
+                    } else {
+                        None
+                    };
                     Some((
                         empty,
                         in_cap,
@@ -2556,11 +2883,7 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         selected_uid,
                         timed,
                         s.selection_poly.clone(),
-                        if s.has_rotated_cursor() {
-                            s.cursor_pos.map(|(x, y, _)| (x, y, s.cursor_angle_deg))
-                        } else {
-                            None
-                        },
+                        cua_draw,
                         s.confirm_ring.clone(),
                         s.ripples.clone(),
                     ))
@@ -2673,7 +2996,7 @@ fn render_overlay_scene_d2d(
     hovered_close: bool,
     selected_uid: Option<u64>,
     sel_poly: Option<&(Vec<(f32, f32)>, Instant)>,
-    rot_cursor: Option<(f32, f32, f32)>,
+    cua_cursor: Option<(f32, f32, f32, f32, f32, bool)>,
     ring: Option<&ConfirmTargetRing>,
     ripples: &[ClickRipple],
 ) -> Result<Vec<HitTarget>, String> {
@@ -2769,9 +3092,9 @@ fn render_overlay_scene_d2d(
         d2d.draw_smooth_ink_stroke(poly, ColorF::rgba(146, 199, 249, 0.85 * fade), 2.2, 1.0);
     }
 
-    // Pass 5: Official Skydive rotated cursor cue (`CURSOR_PATH`, only when `angle != 0`)
-    if let Some((cx, cy, deg)) = rot_cursor {
-        d2d.draw_official_cursor_cue(cx, cy, 28.0, deg);
+    // Pass 5: Native-grade branded Skydive CUA pointer (`CURSOR_PATH`) following AI mouse motion/clicks
+    if let Some((cx, cy, deg, alpha, press_scale, pressing)) = cua_cursor {
+        d2d.draw_official_cua_pointer(cx, cy, 29.0, deg, alpha, press_scale, pressing);
     }
 
     // Pass 6: Delicate expanding click ripples
@@ -3207,6 +3530,7 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
             points,
             stroke,
             width,
+            arrowhead,
             ..
         } => {
             let prog = stroke_playback_progress(points, age_s);
@@ -3226,6 +3550,26 @@ fn render_non_label_primitive_d2d(d2d: &D2dSurface, prim: &DrawPrimitive, age_s:
                 *width,
                 prog,
             );
+            if *arrowhead && points.len() >= 2 && prog >= 0.72 {
+                let tail = points[points.len() - 2];
+                let tip = points[points.len() - 1];
+                let t = ((prog - 0.72) / 0.28).clamp(0.0, 1.0);
+                let head_k = 1.0 - (1.0 - t).powi(3);
+                d2d.draw_arrowhead(
+                    (tail.0, tail.1 + 1.4),
+                    (tip.0, tip.1 + 1.4),
+                    ColorF::rgba(0, 0, 0, 0.22 * stroke.3 * head_k),
+                    *width + 1.2,
+                    head_k,
+                );
+                d2d.draw_arrowhead(
+                    tail,
+                    tip,
+                    ColorF::rgba(stroke.0, stroke.1, stroke.2, stroke.3 * head_k),
+                    *width,
+                    head_k,
+                );
+            }
         }
         DrawPrimitive::Rect {
             x1,
@@ -3425,8 +3769,9 @@ fn render_label_card_d2d(
     let style = resolve_adaptive_label_style(first.bg, first.sampled_bg);
 
     // Measure both full text (for stable right-edge clamping) and currently revealed prefix
-    // (so the frosted pill grows smoothly rightward as each character pops out!).
-    let mut measured: Vec<(&LabelCardItem<'_>, &str, f32, f32, bool)> =
+    // (so the frosted pill grows smoothly rightward with a trailing typing dot as each character pops out!).
+    let dot_r = (size * 0.21).clamp(3.0, 5.4);
+    let mut measured: Vec<(&LabelCardItem<'_>, &str, f32, f32, bool, Option<(f32, f32)>)> =
         Vec::with_capacity(card.len());
     let mut full_content_w = 24.0f32;
     let mut visible_content_w = 20.0f32;
@@ -3434,6 +3779,7 @@ fn render_label_card_d2d(
 
     for (idx, item) in card.iter().enumerate() {
         let vis_text = revealed_text_prefix(item.text, item.age_s);
+        let dot_state = label_typing_dot_state(item.text, item.age_s);
         let full_single =
             d2d.measure_text(item.text, size, weight, max_text_w * 2.0, size * 2.0, false);
         let (full_w, wrapped) = if full_single.width > max_text_w {
@@ -3450,12 +3796,17 @@ fn render_label_card_d2d(
             let sm = d2d.measure_text(vis_text, size, weight, max_text_w * 2.0, size * 2.0, false);
             (sm.width.max(16.0), sm.height.max(size * 1.25))
         };
-        visible_content_w = visible_content_w.max(vis_m.0);
+        let extra_dot_w = if dot_state.is_some() && !wrapped {
+            dot_r * 2.0 + 7.5
+        } else {
+            0.0
+        };
+        visible_content_w = visible_content_w.max(vis_m.0 + extra_dot_w);
         if idx > 0 {
             total_text_h += line_gap;
         }
         total_text_h += vis_m.1;
-        measured.push((item, vis_text, vis_m.0, vis_m.1, wrapped));
+        measured.push((item, vis_text, vis_m.0, vis_m.1, wrapped, dot_state));
     }
 
     let full_bw = full_content_w + pad_x * 2.0;
@@ -3526,8 +3877,11 @@ fn render_label_card_d2d(
         1.0,
     );
 
+    let active_dot_idx = measured
+        .iter()
+        .rposition(|(_, _, _, _, _, ds)| ds.is_some());
     let mut cur_y = by + pad_y;
-    for (item, vis_text, _lw, lh, wrapped) in measured {
+    for (idx, (item, vis_text, lw, lh, wrapped, dot_state)) in measured.into_iter().enumerate() {
         let tx = bx + pad_x;
         let tw = visible_content_w + 6.0;
         let th = lh + 4.0;
@@ -3547,6 +3901,29 @@ fn render_label_card_d2d(
             wrapped,
             false,
         );
+        // Native Skydive/OpenAI character-by-character trailing ink dot (`●`) during reveal
+        if active_dot_idx == Some(idx) {
+            if let Some((dot_a, dot_scale)) = dot_state {
+                let r = (dot_r * dot_scale).max(1.8);
+                let dot_cx = if !wrapped {
+                    (tx + lw + r + 3.5).min(bx + bw - pad_x * 0.55 - r)
+                } else {
+                    (tx + lw + r + 3.0).min(bx + bw - pad_x * 0.55 - r)
+                };
+                let dot_cy = if !wrapped {
+                    cur_y + lh * 0.52
+                } else {
+                    cur_y + lh - (size * 0.56).min(lh * 0.5)
+                };
+                let dot_col = ColorF::rgba(
+                    txt_col.0,
+                    txt_col.1,
+                    txt_col.2,
+                    (txt_col.3 * dot_a * line_alpha).clamp(0.0, 1.0),
+                );
+                d2d.fill_circle(dot_cx, dot_cy, r, dot_col);
+            }
+        }
         cur_y += lh + line_gap;
     }
 
@@ -3680,7 +4057,7 @@ pub fn save_overlay_preview_png(path: &str, theme: &str) -> Result<(), String> {
         true,
         sel_uid,
         None,
-        Some((995.0, 355.0, 15.0)),
+        Some((995.0, 355.0, 15.0, 1.0, 1.0, false)),
         Some(&ring),
         &[],
     )?;
@@ -4258,5 +4635,63 @@ mod tests {
         );
         assert!(ctrl.dismiss_ai_target(card.key_uid));
         assert_eq!(ctrl.scene.lock().unwrap().primitives.len(), 3);
+    }
+
+    #[test]
+    fn selection_lasso_followed_by_open_drag_moves_label_and_pen_arrows_and_typing_dot_work() {
+        let ctrl = OverlayController::new();
+        // Exact wire sequence observed when user asked AI to move "你好" to the right:
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["560,552"],"text":"你好"}),
+            Some("hi_lbl"), 1280, 720, 0, 0, 1280, 720,
+        );
+        // 1. Closed lasso around "你好"
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","points":["554,538","619,538","619,570","554,570","554,538"]}),
+            Some("sel_1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        assert_eq!(ctrl.scene.lock().unwrap().selected_indices, vec![0]);
+
+        // 2. Open 2-point selection drag starting inside the selected box -> translates by (+150, 0)!
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"selection","points":["585,555","735,555"]}),
+            Some("sel_move"), 1280, 720, 0, 0, 1280, 720,
+        );
+        match &ctrl.scene.lock().unwrap().primitives[0] {
+            DrawPrimitive::Label { x, y, .. } => {
+                assert!((*x - 710.0).abs() < 0.5, "expected x=710 after +150 move, got {}", x);
+                assert!((*y - 552.0).abs() < 0.5, "expected y=552, got {}", y);
+            }
+            other => panic!("expected moved Label, got {:?}", other),
+        }
+
+        // 3. 2-point directional pen pointer stroke renders as an arrowhead, while multi-point stroke stays plain ink
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4.0,"points":["1058,245","1113,207"]}),
+            Some("arr_1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["100,100","140,120","180,100"]}),
+            Some("free_1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        {
+            let s = ctrl.scene.lock().unwrap();
+            match (&s.primitives[1], &s.primitives[2]) {
+                (
+                    DrawPrimitive::Polyline { arrowhead: a1, .. },
+                    DrawPrimitive::Polyline { arrowhead: a2, .. },
+                ) => {
+                    assert!(*a1, "2-point angled pen callout must render an arrowhead");
+                    assert!(!*a2, "multi-point freehand pen stroke must remain plain ink");
+                }
+                _ => panic!("expected two polylines"),
+            }
+        }
+
+        // 4. Typing trailing dot is active during reveal, fades gently after, then disappears
+        assert!(label_typing_dot_state("你好世界", 0.05).is_some());
+        let dur = label_typing_dot_state("你好世界", label_reveal_duration_s("你好世界") + 0.10);
+        assert!(dur.is_some() && dur.unwrap().0 < 0.92);
+        assert!(label_typing_dot_state("你好世界", label_reveal_duration_s("你好世界") + 0.40).is_none());
     }
 }

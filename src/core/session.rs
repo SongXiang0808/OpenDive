@@ -365,9 +365,9 @@ fn prepare_official_offer(
 
 fn stall_wait_secs_for_reasoning(reasoning: &str) -> u64 {
     match reasoning.trim().to_ascii_lowercase().as_str() {
-        "xhigh" | "max" => 35,
-        "high" => 28,
-        _ => 22,
+        "xhigh" | "max" => 30,
+        "high" => 22,
+        _ => 15,
     }
 }
 
@@ -381,14 +381,14 @@ fn should_warn_dc_stall(
     if user_speaking {
         return false;
     }
-    let wait_s = reasoning_wait_s.max(18);
-    let task_wait_s = wait_s.saturating_add(10).max(38);
+    let wait_s = reasoning_wait_s.max(14);
+    let task_wait_s = wait_s.saturating_add(8).max(24);
     (active_task && dc_silence_s >= task_wait_s)
         || (dc_silence_s >= wait_s && pending_user_s.is_some_and(|s| s >= wait_s))
 }
 
-/// Returns `true` when an interactive stall has persisted well beyond the warning threshold
-/// (`+18s`) while a task or user turn is still waiting for the model, justifying a seamless
+/// Returns `true` when an interactive stall has persisted beyond the warning grace window
+/// (`+11..16s`) while a task or user turn is still waiting for the model, justifying a seamless
 /// automatic reconnect instead of leaving the user stuck on a silent zombie session.
 fn should_auto_reconnect_stall(
     active_task: bool,
@@ -400,21 +400,45 @@ fn should_auto_reconnect_stall(
     if user_speaking {
         return false;
     }
-    let wait_s = reasoning_wait_s.max(18).saturating_add(18);
-    let task_wait_s = reasoning_wait_s.max(18).saturating_add(10).max(38).saturating_add(18);
-    (active_task && dc_silence_s >= task_wait_s)
-        || (dc_silence_s >= wait_s && pending_user_s.is_some_and(|s| s >= wait_s))
+    let wait_s = reasoning_wait_s.max(14);
+    let grace_s = if wait_s >= 28 { 16 } else if wait_s >= 20 { 14 } else { 11 };
+    let reconnect_wait_s = wait_s.saturating_add(grace_s);
+    let task_reconnect_s = wait_s.saturating_add(8).max(24).saturating_add(12);
+    (active_task && dc_silence_s >= task_reconnect_s)
+        || (dc_silence_s >= reconnect_wait_s && pending_user_s.is_some_and(|s| s >= reconnect_wait_s))
 }
 
 /// Returns `true` if an incoming DataChannel event represents genuine model/task progress.
-/// Background Guardian checks (`computer.safety.started` and `allowed` finishes) can keep
-/// firing on screen/audio frames even after the model output loop has stalled, so they must
-/// NOT falsely clear an active stall warning or reset the model-silence timer.
+/// Background Guardian checks (`computer.safety.started` and `allowed` finishes), transport
+/// echo ACKs (`input.accepted`), and user-only `memory.update` echoes (`user_text` / `user_audio` /
+/// `command_result` without `reasoning` or `command`) must NOT clear `pending_user_turn_at` or
+/// mask a stalled server inference loop!
 fn event_counts_as_model_activity(ev_type: &str, v: &Value) -> bool {
     match ev_type {
-        "computer.safety.started" | "telemetry.frame" => false,
+        "computer.safety.started" | "telemetry.frame" | "input.accepted" => false,
         "computer.safety.finished" => {
             v.get("outcome").and_then(|x| x.as_str()).unwrap_or("allowed") != "allowed"
+        }
+        "memory.update" => {
+            if let Some(items) = v
+                .get("update")
+                .and_then(|u| u.get("upsert_items"))
+                .and_then(|a| a.as_array())
+            {
+                if !items.is_empty()
+                    && items.iter().all(|it| {
+                        matches!(
+                            it.get("type")
+                                .or_else(|| it.get("kind"))
+                                .and_then(|t| t.as_str()),
+                            Some("user_text" | "user_audio" | "command_result")
+                        )
+                    })
+                {
+                    return false;
+                }
+            }
+            true
         }
         _ => true,
     }
@@ -506,8 +530,8 @@ fn test_prepare_official_offer_respects_task_memory_toggle() {
 fn test_should_warn_dc_stall_thresholds() {
     let low_wait = stall_wait_secs_for_reasoning("low");
     let xhigh_wait = stall_wait_secs_for_reasoning("xhigh");
-    assert_eq!(low_wait, 22);
-    assert_eq!(xhigh_wait, 35);
+    assert_eq!(low_wait, 15);
+    assert_eq!(xhigh_wait, 30);
 
     // Idle session without pending user turn never warns.
     assert!(!should_warn_dc_stall(false, 120, None, false, low_wait));
@@ -515,25 +539,26 @@ fn test_should_warn_dc_stall_thresholds() {
     assert!(!should_warn_dc_stall(true, 60, Some(60), true, low_wait));
     assert!(!should_warn_dc_stall(false, 60, Some(60), true, xhigh_wait));
     // Active task below threshold does not warn.
-    assert!(!should_warn_dc_stall(true, 37, None, false, low_wait));
-    assert!(should_warn_dc_stall(true, 38, None, false, low_wait));
+    assert!(!should_warn_dc_stall(true, 23, None, false, low_wait));
+    assert!(should_warn_dc_stall(true, 24, None, false, low_wait));
     // Pending user speech/text waits full reasoning budget AFTER speech ends.
-    assert!(!should_warn_dc_stall(false, 21, Some(21), false, low_wait));
+    assert!(!should_warn_dc_stall(false, 14, Some(14), false, low_wait));
     assert!(!should_warn_dc_stall(false, 10, Some(25), false, low_wait));
-    assert!(should_warn_dc_stall(false, 22, Some(22), false, low_wait));
-    // xhigh reasoning gets a generous 35s post-speech budget so deep thinking never triggers false reconnects.
+    assert!(should_warn_dc_stall(false, 15, Some(15), false, low_wait));
+    // xhigh reasoning gets a generous 30s post-speech budget so deep thinking never triggers false reconnects.
     assert!(!should_warn_dc_stall(false, 24, Some(17), false, xhigh_wait));
-    assert!(!should_warn_dc_stall(false, 34, Some(34), false, xhigh_wait));
-    assert!(should_warn_dc_stall(false, 35, Some(35), false, xhigh_wait));
+    assert!(!should_warn_dc_stall(false, 29, Some(29), false, xhigh_wait));
+    assert!(should_warn_dc_stall(false, 30, Some(30), false, xhigh_wait));
 
-    // Prolonged stall (+18s past warning) qualifies for seamless auto-reconnect.
-    assert!(!should_auto_reconnect_stall(true, 55, None, false, low_wait));
-    assert!(should_auto_reconnect_stall(true, 56, None, false, low_wait));
+    // Prolonged stall past warning grace qualifies for seamless auto-reconnect.
+    assert!(!should_auto_reconnect_stall(true, 35, None, false, low_wait));
+    assert!(should_auto_reconnect_stall(true, 36, None, false, low_wait));
     assert!(!should_auto_reconnect_stall(true, 90, None, true, low_wait));
-    assert!(!should_auto_reconnect_stall(false, 39, Some(39), false, low_wait));
-    assert!(should_auto_reconnect_stall(false, 40, Some(40), false, low_wait));
+    assert!(!should_auto_reconnect_stall(false, 25, Some(25), false, low_wait));
+    assert!(should_auto_reconnect_stall(false, 26, Some(26), false, low_wait));
 
-    // Passive safety-allowed pings must NOT reset model-silence clock or clear a stall banner.
+    // Passive safety-allowed pings, transport input.accepted, and user-only memory echoes must NOT
+    // reset model-silence clock or clear pending_user_turn_at!
     assert!(!event_counts_as_model_activity(
         "computer.safety.started",
         &json!({"type": "computer.safety.started"})
@@ -541,6 +566,22 @@ fn test_should_warn_dc_stall_thresholds() {
     assert!(!event_counts_as_model_activity(
         "computer.safety.finished",
         &json!({"type": "computer.safety.finished", "outcome": "allowed"})
+    ));
+    assert!(!event_counts_as_model_activity(
+        "input.accepted",
+        &json!({"type": "input.accepted"})
+    ));
+    assert!(!event_counts_as_model_activity(
+        "memory.update",
+        &json!({"type": "memory.update", "update": {"upsert_items": [{"type": "user_text"}]}})
+    ));
+    assert!(!event_counts_as_model_activity(
+        "memory.update",
+        &json!({"type": "memory.update", "update": {"upsert_items": [{"type": "command_result"}]}})
+    ));
+    assert!(event_counts_as_model_activity(
+        "memory.update",
+        &json!({"type": "memory.update", "update": {"upsert_items": [{"type": "reasoning"}]}})
     ));
     assert!(event_counts_as_model_activity(
         "computer.safety.finished",
@@ -1412,9 +1453,14 @@ pub async fn run_session(
             }
             Ok(Some(RtcEvent::DataChannelClosed)) | Ok(None) => {
                 let msg = "WebRTC channel closed before session.created".to_string();
-                logx::error("RTC", &msg);
-                emit(UiEvent::Error(msg.clone()));
-                shared_state.set_live_status("Error", Some(active_acct_label), None);
+                logx::warn("RTC", &msg);
+                if cfg.interactive && !is_custom_webrtc && !stop_flag.load(Ordering::Relaxed) {
+                    shared_state.set_live_status("Reconnecting", Some(active_acct_label), None);
+                    emit(UiEvent::AutoReconnect("连接通道抖动，正在自动重连…".to_string()));
+                } else {
+                    emit(UiEvent::Error(msg.clone()));
+                    shared_state.set_live_status("Error", Some(active_acct_label), None);
+                }
                 summary.error = Some(msg);
                 return summary;
             }
@@ -1423,9 +1469,14 @@ pub async fn run_session(
     }
     if !session_created {
         let msg = "Timed out waiting for session.created".to_string();
-        logx::error("RTC", &msg);
-        emit(UiEvent::Error(msg.clone()));
-        shared_state.set_live_status("Error", Some(active_acct_label), None);
+        logx::warn("RTC", &msg);
+        if cfg.interactive && !is_custom_webrtc && !stop_flag.load(Ordering::Relaxed) {
+            shared_state.set_live_status("Reconnecting", Some(active_acct_label), None);
+            emit(UiEvent::AutoReconnect("握手超时，正在自动重连…".to_string()));
+        } else {
+            emit(UiEvent::Error(msg.clone()));
+            shared_state.set_live_status("Error", Some(active_acct_label), None);
+        }
         summary.error = Some(msg);
         return summary;
     }
@@ -3123,6 +3174,10 @@ pub async fn run_session(
         && !server_closed_cleanly
         && summary.error.is_none()
     {
+        logx::warn(
+            "RTC",
+            "Session loop exited on closed WebRTC channel -> triggering seamless auto-reconnect",
+        );
         auto_reconnect_reason = Some("连接意外断开，正在自动重连…".to_string());
     }
 

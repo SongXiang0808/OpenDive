@@ -150,7 +150,7 @@ pub fn build_official_skydive_context(
     let mut ctx = format!(
         "You are controlling a {}x{} Windows desktop. Click coordinates are in image pixels (0..{}, 0..{}). \
 When the task is complete, wait for further instructions. Use hangup only when asked to end the session. \
-Enabled drawing tools: text1, bg (on/off per-label backdrop and move/down/up soft highlighter), pen, pen2, pen3, pen4, pen5, pen6, pen7, eraser (spatial path erase), selection (copy/cut/paste), angle, clear. \
+Enabled drawing tools: text1, bg (on/off per-label backdrop and move/down/up soft highlighter), pen, pen2, pen3, pen4, pen5, pen6, pen7, eraser (spatial path erase), selection (lasso select, drag-move stroke, copy/cut/paste), angle, clear. \
 Use text1 for visible on-screen replies and callouts; consecutive lines form a readable card. Use computer.text only for typing into a focused app.",
         width, height, width, height
     );

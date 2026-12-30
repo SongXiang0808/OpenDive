@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! OpenDive (`opendive`): High-performance Rust Windows alternative client for OpenAI Skydive.
 //!
 //! Architecture:
@@ -263,19 +264,21 @@ fn print_help() {
 
 fn main() {
     let args = parse_args();
+    // In release GUI subsystem mode, attach cleanly to an existing parent console only when
+    // explicit CLI flags are requested so Explorer/ProxyLane launches NEVER flash a black terminal.
+    if args.help || args.headless || args.panel_only || args.smoke_ui_ms.is_some() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     if args.help {
         print_help();
         return;
-    }
-
-    // A private console from Explorer can obscure and own focus instead of the user's app.
-    if !args.headless && !args.panel_only && args.smoke_ui_ms.is_none() {
-        #[link(name="kernel32")] extern "system" {
-            fn GetConsoleProcessList(ids:*mut u32, count:u32)->u32;
-            fn FreeConsole()->i32;
-        }
-        let mut ids=[0u32;2];
-        unsafe {if GetConsoleProcessList(ids.as_mut_ptr(),2)==1 && ids[0]==std::process::id(){FreeConsole();}}
     }
     logx::init(args.log_path.as_deref());
     let shared = Arc::new(SharedAppState::load_or_init());

@@ -952,6 +952,7 @@ impl AppState {
         }
         self.shared.reviews.cancel_all("session_stopped");
         overlay::overlay().set_confirm_ring(None);
+        overlay::overlay().clear_cua_cursor();
         self.ui_rx = None;
         self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
     }

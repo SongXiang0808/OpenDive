@@ -1168,24 +1168,75 @@ impl D2dSurface {
         }
     }
 
-    /// Renders the official Skydive rotated cursor cue (`CURSOR_PATH`) at screen coords.
-    pub fn draw_official_cursor_cue(&self, x: f32, y: f32, size: f32, angle_deg: f32) {
-        if self.cursor_geom.is_null() {
+    /// Draws a rounded-cap Skydive-style chevron arrowhead at `tip` oriented along `(tip - tail)`.
+    pub fn draw_arrowhead(
+        &self,
+        tail: (f32, f32),
+        tip: (f32, f32),
+        col: ColorF,
+        stroke_w: f32,
+        scale_k: f32,
+    ) {
+        let dx = tip.0 - tail.0;
+        let dy = tip.1 - tail.1;
+        let len = dx.hypot(dy);
+        if len < 1.0 || col.a <= 0.002 || scale_k <= 0.02 {
             return;
         }
-        let scale = size / 310.0;
-        // Anchor near pointer tip (395, 390) in the 1024x1024 path coordinate space
-        let xform = Matrix3x2F::translate_scale_rotate(
-            x,
-            y,
-            scale,
-            scale,
-            angle_deg.to_radians(),
+        let ux = dx / len;
+        let uy = dy / len;
+        let head_len = (stroke_w * 3.15).clamp(11.0, 22.0) * scale_k.clamp(0.0, 1.15);
+        let wing_angle = 28.5f32.to_radians();
+        let (sa, ca) = wing_angle.sin_cos();
+        // Rotate (-ux, -uy) by +wing_angle and -wing_angle
+        let lx = tip.0 + (-ux * ca + uy * sa) * head_len;
+        let ly = tip.1 + (-ux * sa - uy * ca) * head_len;
+        let rx = tip.0 + (-ux * ca - uy * sa) * head_len;
+        let ry = tip.1 + (ux * sa - uy * ca) * head_len;
+        self.draw_line(lx, ly, tip.0, tip.1, col, stroke_w);
+        self.draw_line(rx, ry, tip.0, tip.1, col, stroke_w);
+    }
+
+    /// Renders the official Skydive CUA branded pointer (`CURSOR_PATH`) with soft drop shadow,
+    /// high-contrast luminous rim, subtle sky-blue sheen, and click/drag press ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_official_cua_pointer(
+        &self,
+        x: f32,
+        y: f32,
+        size: f32,
+        angle_deg: f32,
+        alpha: f32,
+        press_scale: f32,
+        pressing: bool,
+    ) {
+        if self.cursor_geom.is_null() || alpha <= 0.01 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let sc = press_scale.clamp(0.75, 1.15);
+        let scale = (size * sc) / 310.0;
+        let rad = angle_deg.to_radians();
+
+        // Subtle glowing cyan touch ring at the hotspot tip during click/drag
+        if pressing {
+            self.fill_circle(x, y, 8.5 * sc, ColorF::rgba(146, 199, 249, 0.24 * a));
+            self.draw_circle(x, y, 8.5 * sc, ColorF::rgba(146, 199, 249, 0.72 * a), 1.3);
+        }
+
+        let shadow_xform = Matrix3x2F::translate_scale_rotate(
+            x + 1.6,
+            y + 2.6,
+            scale * 1.03,
+            scale * 1.03,
+            rad,
             395.0,
             390.0,
         );
+        let xform = Matrix3x2F::translate_scale_rotate(
+            x, y, scale, scale, rad, 395.0, 390.0,
+        );
         unsafe {
-            self.set_transform(&xform);
             let f_fill: unsafe extern "system" fn(
                 *mut c_void,
                 *mut c_void,
@@ -1199,18 +1250,61 @@ impl D2dSurface {
                 f32,
                 *mut c_void,
             ) = std::mem::transmute(vtbl_slot(self.rt, 22));
-            self.set_solid(ColorF::rgba(5, 26, 56, 0.92));
+
+            // 1. Soft offset drop shadow for crisp separation over light & dark screens
+            self.set_transform(&shadow_xform);
+            self.set_solid(ColorF::rgba(0, 0, 0, 0.30 * a));
             f_fill(self.rt, self.cursor_geom, self.solid_brush, ptr::null_mut());
-            self.set_solid(ColorF::rgba(227, 252, 255, 0.95));
+
+            // 2. Main obsidian-to-sapphire gradient pointer body
+            self.set_transform(&xform);
+            let stops = [
+                GradientStop {
+                    position: 0.0,
+                    color: ColorF::rgba(22, 34, 58, 0.96 * a),
+                },
+                GradientStop {
+                    position: 0.55,
+                    color: ColorF::rgba(14, 24, 44, 0.96 * a),
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: ColorF::rgba(36, 86, 152, 0.94 * a),
+                },
+            ];
+            if let Some(gb) = self.create_linear_brush(
+                Point2F { x: 390.0, y: 385.0 },
+                Point2F { x: 660.0, y: 690.0 },
+                &stops,
+            ) {
+                f_fill(self.rt, self.cursor_geom, gb, ptr::null_mut());
+                com_release(gb);
+            } else {
+                self.set_solid(ColorF::rgba(14, 24, 44, 0.96 * a));
+                f_fill(self.rt, self.cursor_geom, self.solid_brush, ptr::null_mut());
+            }
+
+            // 3. Crisp luminous white rim with subtle cyan tint on press
+            let rim = if pressing {
+                ColorF::rgba(190, 236, 255, 0.98 * a)
+            } else {
+                ColorF::rgba(246, 251, 255, 0.98 * a)
+            };
+            self.set_solid(rim);
             f_draw(
                 self.rt,
                 self.cursor_geom,
                 self.solid_brush,
-                (1.5 / scale).max(10.0),
+                (1.85 / scale).max(14.0),
                 self.round_stroke,
             );
             self.set_transform(&Matrix3x2F::IDENTITY);
         }
+    }
+
+    /// Renders the official Skydive rotated cursor cue (`CURSOR_PATH`) at screen coords.
+    pub fn draw_official_cursor_cue(&self, x: f32, y: f32, size: f32, angle_deg: f32) {
+        self.draw_official_cua_pointer(x, y, size, angle_deg, 1.0, 1.0, false);
     }
 
     /// Measures text with DirectWrite using the native Windows 11 font stack + automatic CJK fallback.

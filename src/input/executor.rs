@@ -208,6 +208,7 @@ impl CommandExecutor {
             self.last_injected_screen_pos = None;
             self.takeover_coords = Some(info);
             self.release_all();
+            ui::overlay::overlay().clear_cua_cursor();
             return Some(info);
         }
         None
@@ -1617,6 +1618,9 @@ impl CommandExecutor {
         if self.ai_overlay_drag_active {
             ui::overlay::overlay().update_ai_drag(sx, sy);
         }
+        if self.interactive_mode {
+            ui::overlay::overlay().update_cua_cursor(sx, sy, None, false);
+        }
         self.mark_delivery();self.last_injected_screen_pos=Some((sx,sy,std::time::Instant::now()));Ok(())
     }
 
@@ -1646,6 +1650,9 @@ impl CommandExecutor {
             return Err(PointerFault::Failed("target_changed_or_unavailable"));
         }
         self.ai_overlay_drag_active = true;
+        if self.interactive_mode {
+            ui::overlay::overlay().update_cua_cursor(sx0, sy0, Some(true), true);
+        }
         self.cancellable_sleep(16);
         let mut result = Ok(());
         let speed = Some(speed.unwrap_or(DEFAULT_GAME_DRAG_SPEED_PT_PER_S));
@@ -1672,6 +1679,10 @@ impl CommandExecutor {
         }
         self.ai_overlay_drag_active = false;
         ui::overlay::overlay().end_ai_drag();
+        if self.interactive_mode {
+            let (ex, ey) = self.frame_to_screen(self.cur_x, self.cur_y);
+            ui::overlay::overlay().update_cua_cursor(ex, ey, Some(false), false);
+        }
         result
     }
 
@@ -1754,6 +1765,9 @@ impl CommandExecutor {
         if self.is_interrupted(){return Err(PointerFault::Cancelled)}
         let dest=if pin.targeted&&!self.dry_run{Some(pin.child.as_ref().ok_or(PointerFault::Failed("target_changed_or_unavailable"))?.hwnd())}else{None};
         if !self.mouse_packet(button,true,dest,pin.local){return Err(PointerFault::Failed("input_rejected"))}
+        if self.interactive_mode && !self.dry_run && !pin.targeted {
+            ui::overlay::overlay().update_cua_cursor(pin.screen.0, pin.screen.1, Some(true), true);
+        }
         self.mark_delivery();self.pointer_visual_committed=true;
         self.held_buttons.insert(button.to_owned());self.held_button_pins.insert(button.to_owned(),pin.clone());
         if let Some(h)=dest{self.focused_hwnd=Some(h)}
@@ -1768,6 +1782,10 @@ impl CommandExecutor {
             let Some(p)=pointer_guard::pinned_release_point(&pin,screen)else{return false};(Some(p.0),p.1)
         }else{(None,pin.local)};
         if !self.mouse_packet(button,false,dest.0,dest.1){return false}
+        if self.interactive_mode && !self.dry_run && !pin.targeted {
+            let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+            ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
+        }
         self.held_buttons.remove(button);self.held_button_pins.remove(button);true
     }
     fn begin_key(&mut self,vk:u16)->bool{
