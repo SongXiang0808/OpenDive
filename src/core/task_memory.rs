@@ -223,6 +223,7 @@ pub fn reset_all(dir: &Path) -> Result<usize, String> {
             if fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
+            let _ = fs::remove_file(backup_path_for(&path));
         }
     }
     Ok(removed)
@@ -301,12 +302,14 @@ pub struct TaskMemorySession {
     page_time: u64,
     /// Tracks whether fast page-cache atomic writes have happened since the last durable fsync.
     needs_durable_sync: bool,
+    last_durable_sync: std::time::Instant,
 }
 
 impl Drop for TaskMemorySession {
     fn drop(&mut self) {
         if self.needs_durable_sync {
             let _ = save_archive_atomic(&self.path, &self.archive, true);
+            let _ = save_archive_atomic(&backup_path_for(&self.path), &self.archive, true);
             self.needs_durable_sync = false;
         }
     }
@@ -623,6 +626,7 @@ impl TaskMemorySession {
             pinned_history: None,
             page_time: now_unix_secs(),
             needs_durable_sync: false,
+            last_durable_sync: std::time::Instant::now(),
         })
     }
 
@@ -873,11 +877,19 @@ impl TaskMemorySession {
             }
             // High-frequency item-only reasoning updates (~3/s) use atomic page-cache replacement
             // to avoid stalling the DataChannel event loop with repeated physical disk fsyncs;
-            // task/file updates and session Drop always perform a durable fsync.
-            let durable = snapshot_changed || self.archive.revision == 1;
+            // task/file updates, periodic 10s checkpoints, and session Drop perform a durable fsync
+            // and refresh the `<key>.json.bak` crash-recovery snapshot so NTFS power loss/reset
+            // can never leave an unrecoverable zero-filled archive.
+            let periodic_checkpoint =
+                self.last_durable_sync.elapsed() >= std::time::Duration::from_secs(10);
+            let durable = snapshot_changed || self.archive.revision == 1 || periodic_checkpoint;
             if let Err(e) = save_archive_atomic(&self.path, &self.archive, durable) {
                 rb.restore(&mut self.archive);
                 return Err(e);
+            }
+            if durable {
+                let _ = save_archive_atomic(&backup_path_for(&self.path), &self.archive, true);
+                self.last_durable_sync = std::time::Instant::now();
             }
             self.needs_durable_sync = !durable;
             (self.archive.revision, deltas)
@@ -1092,34 +1104,14 @@ fn open_exclusive_lock_with_wait(
     }
 }
 
-fn read_archive(path: &Path) -> Result<Archive, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Archive::fresh()),
-        Err(e) => return Err(format!("Failed opening task_memory archive: {}", e)),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed reading archive metadata: {}", e))?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err("Expected regular task_memory archive file".to_string());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_STORE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed reading archive: {}", e))?;
-    if bytes.len() > MAX_STORE_BYTES {
-        return Err("Task memory archive exceeds 32 MiB limit".to_string());
-    }
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
 
-    let mut data: Archive = serde_json::from_slice(&bytes)
+fn parse_validated_archive_bytes(bytes: &[u8]) -> Result<Archive, String> {
+    let mut data: Archive = serde_json::from_slice(bytes)
         .map_err(|_| "Corrupt task_memory archive; refusing to overwrite".to_string())?;
     if data.version != 1 {
         return Err(format!(
@@ -1136,14 +1128,74 @@ fn read_archive(path: &Path) -> Result<Archive, String> {
     {
         return Err("Inconsistent task_memory archive; refusing to overwrite".to_string());
     }
-
     let now = now_unix_secs();
-    if now.saturating_sub(data.created) >= LIFETIME_SECS {
-        let _ = fs::remove_file(path);
-        return Ok(Archive::fresh());
-    }
     data.items.retain(|_, v| !is_expired(v, now));
     Ok(data)
+}
+
+fn read_archive_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed opening task_memory archive: {}", e)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed reading archive metadata: {}", e))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("Expected regular task_memory archive file".to_string());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading archive: {}", e))?;
+    if bytes.len() > MAX_STORE_BYTES {
+        return Err("Task memory archive exceeds 32 MiB limit".to_string());
+    }
+    Ok(Some(bytes))
+}
+
+fn read_archive(path: &Path) -> Result<Archive, String> {
+    let Some(bytes) = read_archive_file_bytes(path)? else {
+        return Ok(Archive::fresh());
+    };
+
+    match parse_validated_archive_bytes(&bytes) {
+        Ok(data) => {
+            let now = now_unix_secs();
+            if now.saturating_sub(data.created) >= LIFETIME_SECS {
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(backup_path_for(path));
+                return Ok(Archive::fresh());
+            }
+            Ok(data)
+        }
+        Err(primary_err) => {
+            // 1. Try automatic crash-recovery from our last durable `.bak` checkpoint.
+            let bak = backup_path_for(path);
+            if let Ok(Some(bak_bytes)) = read_archive_file_bytes(&bak) {
+                if let Ok(recovered) = parse_validated_archive_bytes(&bak_bytes) {
+                    let _ = save_archive_atomic(path, &recovered, true);
+                    return Ok(recovered);
+                }
+            }
+            // 2. If the primary file is 100% NUL bytes (unmistakable NTFS crash/reset zero-fill
+            //    artifact with zero user data present), remove it and start a clean archive so
+            //    task memory self-heals instead of failing permanently on every reconnect.
+            if !bytes.is_empty() && bytes.iter().all(|&b| b == 0) {
+                let _ = fs::remove_file(path);
+                return Ok(Archive::fresh());
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1836,6 +1888,39 @@ mod tests {
         assert_eq!(disk_summary.max_revision, 1);
         assert!(disk_summary.total_bytes > 0);
         drop(sess);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovers_from_backup_or_zero_filled_ntfs_corruption() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "crash_rec").unwrap();
+        sess.handle_event(&first_update()).unwrap();
+        assert_eq!(sess.revision(), 1);
+        drop(sess);
+
+        // Simulate NTFS zero-fill on primary file while `.bak` survives -> restores revision=1!
+        let primary = dir.join("crash_rec.json");
+        let bak = backup_path_for(&primary);
+        assert!(bak.exists());
+        fs::write(&primary, vec![0u8; 4096]).unwrap();
+        let recovered = TaskMemorySession::open(&dir, "crash_rec").unwrap();
+        assert_eq!(recovered.revision(), 1);
+        assert_eq!(recovered.task_count(), 1);
+        drop(recovered);
+
+        // Simulate NTFS zero-fill with NO `.bak` -> self-heals cleanly to fresh archive instead of failing!
+        let _ = fs::remove_file(&bak);
+        fs::write(&primary, vec![0u8; 8192]).unwrap();
+        let fresh = TaskMemorySession::open(&dir, "crash_rec").unwrap();
+        assert_eq!(fresh.revision(), 0);
+        assert!(!primary.exists());
+        drop(fresh);
+
+        // Non-zero corrupt JSON with NO `.bak` STILL refuses to overwrite so inspectable data is preserved!
+        fs::write(&primary, b"{not valid json").unwrap();
+        let err = TaskMemorySession::open(&dir, "crash_rec").err().unwrap();
+        assert!(err.contains("Corrupt task_memory archive"));
         let _ = fs::remove_dir_all(dir);
     }
 }

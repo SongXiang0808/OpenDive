@@ -304,13 +304,28 @@ fn prepare_official_offer(
     }
 }
 
+fn stall_wait_secs_for_reasoning(reasoning: &str) -> u64 {
+    match reasoning.trim().to_ascii_lowercase().as_str() {
+        "xhigh" | "max" => 35,
+        "high" => 28,
+        _ => 22,
+    }
+}
+
 fn should_warn_dc_stall(
     active_task: bool,
     dc_silence_s: u64,
     pending_user_s: Option<u64>,
+    user_speaking: bool,
+    reasoning_wait_s: u64,
 ) -> bool {
-    (active_task && dc_silence_s >= 25)
-        || (dc_silence_s >= 16 && pending_user_s.is_some_and(|s| s >= 16))
+    if user_speaking {
+        return false;
+    }
+    let wait_s = reasoning_wait_s.max(18);
+    let task_wait_s = wait_s.saturating_add(10).max(38);
+    (active_task && dc_silence_s >= task_wait_s)
+        || (dc_silence_s >= wait_s && pending_user_s.is_some_and(|s| s >= wait_s))
 }
 
 fn update_active_task_from_memory(active_task_running: &mut bool, res: &MemoryHandleResult) {
@@ -383,18 +398,27 @@ fn test_prepare_official_offer_respects_task_memory_toggle() {
 #[cfg(test)]
 #[test]
 fn test_should_warn_dc_stall_thresholds() {
+    let low_wait = stall_wait_secs_for_reasoning("low");
+    let xhigh_wait = stall_wait_secs_for_reasoning("xhigh");
+    assert_eq!(low_wait, 22);
+    assert_eq!(xhigh_wait, 35);
+
     // Idle session without pending user turn never warns.
-    assert!(!should_warn_dc_stall(false, 120, None));
-    // Active task below threshold (e.g. normal 8-17s pause) does not warn.
-    assert!(!should_warn_dc_stall(true, 17, None));
-    assert!(!should_warn_dc_stall(true, 24, None));
-    // Active task silent for >= 25s warns.
-    assert!(should_warn_dc_stall(true, 25, None));
-    // Pending user speech/text silent for >= 16s warns even if no task is marked active.
-    assert!(!should_warn_dc_stall(false, 15, Some(15)));
-    assert!(!should_warn_dc_stall(false, 10, Some(20)));
-    assert!(should_warn_dc_stall(false, 16, Some(16)));
-    assert!(should_warn_dc_stall(true, 18, Some(16)));
+    assert!(!should_warn_dc_stall(false, 120, None, false, low_wait));
+    // While user is actively speaking, NEVER fire a false stall banner.
+    assert!(!should_warn_dc_stall(true, 60, Some(60), true, low_wait));
+    assert!(!should_warn_dc_stall(false, 60, Some(60), true, xhigh_wait));
+    // Active task below threshold does not warn.
+    assert!(!should_warn_dc_stall(true, 37, None, false, low_wait));
+    assert!(should_warn_dc_stall(true, 38, None, false, low_wait));
+    // Pending user speech/text waits full reasoning budget AFTER speech ends.
+    assert!(!should_warn_dc_stall(false, 21, Some(21), false, low_wait));
+    assert!(!should_warn_dc_stall(false, 10, Some(25), false, low_wait));
+    assert!(should_warn_dc_stall(false, 22, Some(22), false, low_wait));
+    // xhigh reasoning gets a generous 35s post-speech budget so deep thinking never triggers false reconnects.
+    assert!(!should_warn_dc_stall(false, 24, Some(17), false, xhigh_wait));
+    assert!(!should_warn_dc_stall(false, 34, Some(34), false, xhigh_wait));
+    assert!(should_warn_dc_stall(false, 35, Some(35), false, xhigh_wait));
 }
 
 fn dispatch_memory_result(
@@ -1821,7 +1845,10 @@ pub async fn run_session(
     let mut last_esc_tap: Option<Instant> = None;
     let mut last_server_dc_at = Instant::now();
     let mut pending_user_turn_at: Option<Instant> = None;
+    let mut user_speaking = false;
+    let mut last_speech_at: Option<Instant> = None;
     let mut speech_streak: u32 = 0;
+    let reasoning_stall_wait_s = stall_wait_secs_for_reasoning(&cfg.reasoning);
     let mut last_speech_frames: u64 = mic
         .as_ref()
         .map(|m| m.observation_stats().rms_ge_015_frames)
@@ -1970,16 +1997,29 @@ pub async fn run_session(
                     let delta_speech = cur_speech_frames.saturating_sub(last_speech_frames);
                     last_speech_frames = cur_speech_frames;
                     let lvl = f32::from_bits(mic_level.load(Ordering::Relaxed));
-                    if delta_speech >= 8 || lvl >= 0.10 {
+                    if delta_speech >= 6 || lvl >= 0.08 {
                         speech_streak = speech_streak.saturating_add(1);
                         if speech_streak >= 2 {
-                            pending_user_turn_at.get_or_insert_with(Instant::now);
+                            // User is still actively speaking: do NOT start the server-silence timer
+                            // until speech actually finishes (prevents false stall alerts during long dictation).
+                            user_speaking = true;
+                            last_speech_at = Some(Instant::now());
+                            pending_user_turn_at = None;
                         }
                     } else {
                         speech_streak = 0;
+                        if user_speaking
+                            && last_speech_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
+                        {
+                            user_speaking = false;
+                            pending_user_turn_at = Some(Instant::now());
+                        }
                     }
                 } else {
                     speech_streak = 0;
+                    user_speaking = false;
+                    last_speech_at = None;
                 }
                 let mut ctx_val = snapshot_desktop_context(src_ox, src_oy, src_w, src_h);
                 // Compare window state ignoring sub-pixel cursor jitter so we only log/send on real window/title/state change!
@@ -2099,7 +2139,13 @@ pub async fn run_session(
                 if cfg.interactive && !is_custom_webrtc {
                     let dc_silence_s = last_server_dc_at.elapsed().as_secs();
                     let pending_user_s = pending_user_turn_at.map(|t| t.elapsed().as_secs());
-                    if should_warn_dc_stall(active_task_running, dc_silence_s, pending_user_s) {
+                    if should_warn_dc_stall(
+                        active_task_running,
+                        dc_silence_s,
+                        pending_user_s,
+                        user_speaking,
+                        reasoning_stall_wait_s,
+                    ) {
                         if !stall_warned {
                             stall_warned = true;
                             last_stall_update_at = Some(Instant::now());
@@ -2193,6 +2239,8 @@ pub async fn run_session(
                     Ok(Some(RtcEvent::DataMessage(txt))) => {
                         last_server_dc_at = Instant::now();
                         pending_user_turn_at = None;
+                        user_speaking = false;
+                        last_speech_at = None;
                         speech_streak = 0;
                         if stall_warned {
                             stall_warned = false;
@@ -2321,15 +2369,13 @@ pub async fn run_session(
                                     }else{None};
                                     let ingested=accumulator.ingest_batch_protocol(&v,epoch_protocol);
                                     if !ingested.commands.is_empty() {
-                                        let mut saw_terminal_cmd = false;
-                                        let mut saw_non_terminal_cmd = false;
-                                        for rc in &ingested.commands {
+                                        let saw_terminal_cmd = ingested.commands.iter().any(|rc| {
                                             let ct = rc
                                                 .command
                                                 .get("type")
                                                 .and_then(|x| x.as_str())
                                                 .unwrap_or("");
-                                            if matches!(
+                                            matches!(
                                                 ct,
                                                 "stop"
                                                     | "computer.stop"
@@ -2338,16 +2384,10 @@ pub async fn run_session(
                                                     | "task.finish"
                                                     | "hangup"
                                                     | "computer.hangup"
-                                            ) {
-                                                saw_terminal_cmd = true;
-                                            } else if !ct.is_empty() {
-                                                saw_non_terminal_cmd = true;
-                                            }
-                                        }
+                                            )
+                                        });
                                         if saw_terminal_cmd {
                                             active_task_running = false;
-                                        } else if saw_non_terminal_cmd {
-                                            active_task_running = true;
                                         }
                                     }
                                     if let Some(k)=delivery{
