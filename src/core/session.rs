@@ -40,6 +40,7 @@ pub enum UiEvent {
     ActionUpdate(String),
     AiMessage(String),
     StallWarning(Option<String>),
+    AutoReconnect(String),
     TerminalNotice{message:String,received:Arc<AtomicBool>},
     Stats {
         rtt_ms: f64,
@@ -385,6 +386,39 @@ fn should_warn_dc_stall(
         || (dc_silence_s >= wait_s && pending_user_s.is_some_and(|s| s >= wait_s))
 }
 
+/// Returns `true` when an interactive stall has persisted well beyond the warning threshold
+/// (`+18s`) while a task or user turn is still waiting for the model, justifying a seamless
+/// automatic reconnect instead of leaving the user stuck on a silent zombie session.
+fn should_auto_reconnect_stall(
+    active_task: bool,
+    dc_silence_s: u64,
+    pending_user_s: Option<u64>,
+    user_speaking: bool,
+    reasoning_wait_s: u64,
+) -> bool {
+    if user_speaking {
+        return false;
+    }
+    let wait_s = reasoning_wait_s.max(18).saturating_add(18);
+    let task_wait_s = reasoning_wait_s.max(18).saturating_add(10).max(38).saturating_add(18);
+    (active_task && dc_silence_s >= task_wait_s)
+        || (dc_silence_s >= wait_s && pending_user_s.is_some_and(|s| s >= wait_s))
+}
+
+/// Returns `true` if an incoming DataChannel event represents genuine model/task progress.
+/// Background Guardian checks (`computer.safety.started` and `allowed` finishes) can keep
+/// firing on screen/audio frames even after the model output loop has stalled, so they must
+/// NOT falsely clear an active stall warning or reset the model-silence timer.
+fn event_counts_as_model_activity(ev_type: &str, v: &Value) -> bool {
+    match ev_type {
+        "computer.safety.started" | "telemetry.frame" => false,
+        "computer.safety.finished" => {
+            v.get("outcome").and_then(|x| x.as_str()).unwrap_or("allowed") != "allowed"
+        }
+        _ => true,
+    }
+}
+
 fn update_active_task_from_memory(active_task_running: &mut bool, res: &MemoryHandleResult) {
     if res.task_deltas.is_empty() {
         return;
@@ -490,6 +524,35 @@ fn test_should_warn_dc_stall_thresholds() {
     assert!(!should_warn_dc_stall(false, 24, Some(17), false, xhigh_wait));
     assert!(!should_warn_dc_stall(false, 34, Some(34), false, xhigh_wait));
     assert!(should_warn_dc_stall(false, 35, Some(35), false, xhigh_wait));
+
+    // Prolonged stall (+18s past warning) qualifies for seamless auto-reconnect.
+    assert!(!should_auto_reconnect_stall(true, 55, None, false, low_wait));
+    assert!(should_auto_reconnect_stall(true, 56, None, false, low_wait));
+    assert!(!should_auto_reconnect_stall(true, 90, None, true, low_wait));
+    assert!(!should_auto_reconnect_stall(false, 39, Some(39), false, low_wait));
+    assert!(should_auto_reconnect_stall(false, 40, Some(40), false, low_wait));
+
+    // Passive safety-allowed pings must NOT reset model-silence clock or clear a stall banner.
+    assert!(!event_counts_as_model_activity(
+        "computer.safety.started",
+        &json!({"type": "computer.safety.started"})
+    ));
+    assert!(!event_counts_as_model_activity(
+        "computer.safety.finished",
+        &json!({"type": "computer.safety.finished", "outcome": "allowed"})
+    ));
+    assert!(event_counts_as_model_activity(
+        "computer.safety.finished",
+        &json!({"type": "computer.safety.finished", "outcome": "blocked"})
+    ));
+    assert!(event_counts_as_model_activity(
+        "computer.commands",
+        &json!({"type": "computer.commands"})
+    ));
+    assert!(event_counts_as_model_activity(
+        "memory.update",
+        &json!({"type": "memory.update"})
+    ));
 }
 
 fn dispatch_memory_result(
@@ -1928,6 +1991,8 @@ pub async fn run_session(
     let mut last_stall_update_at: Option<Instant> = None;
     let mut pc_was_connected = rtc.shared().pc_connected.load(Ordering::Relaxed);
     let mut pc_disconnected_at: Option<Instant> = None;
+    let mut auto_reconnect_reason: Option<String> = None;
+    let mut server_closed_cleanly = false;
     let deadline = cfg
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
@@ -2180,7 +2245,8 @@ pub async fn run_session(
                     pc_disconnected_at = None;
                 } else if pc_was_connected {
                     let since = *pc_disconnected_at.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_secs(8) {
+                    let disconnect_limit = if cfg.interactive && !is_custom_webrtc { 6 } else { 8 };
+                    if since.elapsed() >= Duration::from_secs(disconnect_limit) {
                         logx::warn(
                             "RTC",
                             &format!(
@@ -2202,9 +2268,14 @@ pub async fn run_session(
                                 }),
                             );
                         }
-                        let msg = "WebRTC 连接已中断，请点击 Retry 重连".to_string();
-                        summary.error = Some(msg.clone());
-                        emit(UiEvent::Error(msg));
+                        if cfg.interactive && !is_custom_webrtc && !stop_flag.load(Ordering::Relaxed) {
+                            auto_reconnect_reason =
+                                Some("WebRTC 连接波动，正在自动重连…".to_string());
+                        } else {
+                            let msg = "WebRTC 连接已中断，请点击 Retry 重连".to_string();
+                            summary.error = Some(msg.clone());
+                            emit(UiEvent::Error(msg));
+                        }
                         break;
                     }
                 }
@@ -2212,6 +2283,40 @@ pub async fn run_session(
                 if cfg.interactive && !is_custom_webrtc {
                     let dc_silence_s = last_server_dc_at.elapsed().as_secs();
                     let pending_user_s = pending_user_turn_at.map(|t| t.elapsed().as_secs());
+                    if should_auto_reconnect_stall(
+                        active_task_running,
+                        dc_silence_s,
+                        pending_user_s,
+                        user_speaking,
+                        reasoning_stall_wait_s,
+                    ) {
+                        logx::warn(
+                            "RTC",
+                            &format!(
+                                "Prolonged server silence ({}s, active_task={}, pending_user_s={:?}, rtt_ms={:.1}, bwe_kbps={}) -> triggering seamless auto-reconnect",
+                                dc_silence_s,
+                                active_task_running,
+                                pending_user_s,
+                                st.rtt_ms,
+                                rtc.video_bitrate_bps() / 1000,
+                            ),
+                        );
+                        if let Some(ref rec) = recorder {
+                            rec.record_event(
+                                "rtc.stall_auto_reconnect",
+                                json!({
+                                    "dc_silence_s": dc_silence_s,
+                                    "active_task": active_task_running,
+                                    "pending_user_s": pending_user_s,
+                                    "rtt_ms": st.rtt_ms,
+                                    "video_bwe_kbps": rtc.video_bitrate_bps() / 1000,
+                                }),
+                            );
+                        }
+                        auto_reconnect_reason =
+                            Some(format!("云端 {}s 无响应，正在自动重连…", dc_silence_s));
+                        break;
+                    }
                     if should_warn_dc_stall(
                         active_task_running,
                         dc_silence_s,
@@ -2316,18 +2421,25 @@ pub async fn run_session(
             ev_opt = tokio::time::timeout(Duration::from_millis(120), rtc_rx.recv()) => {
                 match ev_opt {
                     Ok(Some(RtcEvent::DataMessage(txt))) => {
-                        last_server_dc_at = Instant::now();
-                        pending_user_turn_at = None;
-                        user_speaking = false;
-                        last_speech_at = None;
-                        speech_streak = 0;
-                        if stall_warned {
-                            stall_warned = false;
-                            last_stall_update_at = None;
-                            logx::info("RTC", "Server DataChannel activity resumed");
-                            emit(UiEvent::StallWarning(None));
+                        let parsed = serde_json::from_str::<Value>(&txt).ok();
+                        let counts_as_activity = parsed.as_ref().is_none_or(|v| {
+                            let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            event_counts_as_model_activity(ev_type, v)
+                        });
+                        if counts_as_activity {
+                            last_server_dc_at = Instant::now();
+                            pending_user_turn_at = None;
+                            user_speaking = false;
+                            last_speech_at = None;
+                            speech_streak = 0;
+                            if stall_warned {
+                                stall_warned = false;
+                                last_stall_update_at = None;
+                                logx::info("RTC", "Server DataChannel activity resumed");
+                                emit(UiEvent::StallWarning(None));
+                            }
                         }
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if let Some(v) = parsed {
                             let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             if let Some(ref rec) = recorder {
                                 if ev_type.starts_with("memory.") {
@@ -2796,6 +2908,7 @@ pub async fn run_session(
                                         .and_then(|x| x.as_str())
                                         .unwrap_or("server_closed");
                                     logx::info("RTC", &format!("session.closed ({})", reason));
+                                    server_closed_cleanly = true;
                                     break;
                                 }
                                 "error" => {
@@ -2845,6 +2958,15 @@ pub async fn run_session(
                     }
                     Ok(Some(RtcEvent::DataChannelClosed)) | Ok(None) => {
                         logx::info("RTC", "DataChannel closed");
+                        if cfg.interactive
+                            && !is_custom_webrtc
+                            && !stop_flag.load(Ordering::Relaxed)
+                            && !exec_finished.load(Ordering::Relaxed)
+                            && !server_closed_cleanly
+                        {
+                            auto_reconnect_reason =
+                                Some("数据通道意外断开，正在自动重连…".to_string());
+                        }
                         break;
                     }
                     Err(_) => {}
@@ -2932,7 +3054,22 @@ pub async fn run_session(
         }
     }
 
-    if rust_custom && summary.error.is_some() {
+    if auto_reconnect_reason.is_none()
+        && rtc.shared().closed.load(Ordering::Relaxed)
+        && cfg.interactive
+        && !is_custom_webrtc
+        && !stop_flag.load(Ordering::Relaxed)
+        && !exec_finished.load(Ordering::Relaxed)
+        && !server_closed_cleanly
+        && summary.error.is_none()
+    {
+        auto_reconnect_reason = Some("连接意外断开，正在自动重连…".to_string());
+    }
+
+    if let Some(reason) = auto_reconnect_reason {
+        shared_state.set_live_status("Reconnecting", None, None);
+        emit(UiEvent::AutoReconnect(reason));
+    } else if rust_custom && summary.error.is_some() {
         shared_state.set_live_status("Error", None, None);
     } else if summary.finished {
         shared_state.set_live_status("Done", None, None);

@@ -338,9 +338,18 @@ impl DllRtcPeer {
         Ok(())
     }
 
-    pub fn configure_video(&self, width: i32, height: i32) -> bool {
+    /// Configures libwebrtc's video `RtpSender` encoding limits inside `SkydiveRTC.dll`:
+    /// - `max_bitrate_bps`: `RtpEncodingParameters::max_bitrate_bps` in bits/sec (e.g. `2_000_000`)
+    /// - `max_framerate`: `RtpEncodingParameters::max_framerate` in fps (e.g. `8`)
+    /// Also sets `degradation_preference = MAINTAIN_RESOLUTION` inside the DLL.
+    ///
+    /// Verified against `SkydiveRTC.dll!skydive_rtc_configure_video` (`0x1808a0f30` -> `0x180899080`):
+    /// passing `(width, height)` such as `(1280, 720)` erroneously capped WebRTC BWE and pacing to
+    /// 1,280 bps (1.28 kbps) and 720 fps, causing severe frame drops and PLI storms.
+    pub fn configure_video_limits(&self, max_bitrate_bps: i32, max_framerate: i32) -> bool {
+        let (bps, fps) = sanitize_dll_video_limits(max_bitrate_bps, max_framerate);
         let _g = self.call_lock.lock().unwrap();
-        unsafe { (self.fn_configure_video)(self.handle, width, height) }
+        unsafe { (self.fn_configure_video)(self.handle, bps, fps) }
     }
 
     pub fn push_video(&self, hdr: &[u8], body: &[u8], width: i32, height: i32, is_keyframe: bool) {
@@ -464,7 +473,8 @@ impl RtcPeer{
     pub fn shared(&self)->&Arc<RtcShared>{match self{Self::Dll(p)=>p.shared(),Self::Rust(p)=>p.shared()}}
     pub fn offer_sdp(&self)->Result<String,String>{match self{Self::Dll(p)=>p.offer_sdp(),Self::Rust(p)=>p.offer_sdp()}}
     pub fn set_answer_sdp(&self,s:&str)->Result<(),String>{match self{Self::Dll(p)=>p.set_answer_sdp(s),Self::Rust(p)=>p.set_answer_sdp(s)}}
-    pub fn configure_video(&self,w:i32,h:i32)->bool{match self{Self::Dll(p)=>p.configure_video(w,h),Self::Rust(p)=>p.configure_video(w,h)}}
+    pub fn configure_video(&self,w:i32,h:i32)->bool{match self{Self::Dll(p)=>p.configure_video_limits(2_000_000,8),Self::Rust(p)=>p.configure_video(w,h)}}
+    pub fn configure_video_limits(&self,max_bitrate_bps:i32,max_framerate:i32)->bool{match self{Self::Dll(p)=>p.configure_video_limits(max_bitrate_bps,max_framerate),Self::Rust(_)=>true}}
     pub fn push_video(&self,hdr:&[u8],body:&[u8],w:i32,h:i32,key:bool){match self{Self::Dll(p)=>p.push_video(hdr,body,w,h,key),Self::Rust(p)=>{let _=p.push_video_checked(hdr,body,w,h,key,Instant::now());}}}
     pub fn push_video_checked(&self,hdr:&[u8],body:&[u8],w:i32,h:i32,key:bool,at:Instant)->bool{match self{Self::Dll(p)=>{p.push_video(hdr,body,w,h,key);true},Self::Rust(p)=>p.push_video_checked(hdr,body,w,h,key,at).is_ok()}}
     pub fn submit_native_video(&self,hdr:&[u8],body:&[u8],w:i32,h:i32,key:bool,at:Instant)->Option<opendive_rust_media_transport::compat_rtc::VideoPending>{match self{Self::Dll(_)=>None,Self::Rust(p)=>p.submit_video(hdr,body,w,h,key,at).ok()}}
@@ -484,6 +494,13 @@ impl RtcPeer{
     pub fn stats(&self)->RtcStats{match self{Self::Dll(p)=>p.stats(),Self::Rust(p)=>p.stats()}}
     pub fn control_transport_stats(&self)->Option<opendive_rust_media_transport::compat_rtc::ControlTransportStats>{match self{Self::Dll(_)=>None,Self::Rust(p)=>Some(p.control_transport_stats())}}
     pub fn audio_transport_stats(&self)->Option<opendive_rust_media_transport::compat_rtc::AudioTransportStats>{match self{Self::Dll(_)=>None,Self::Rust(p)=>Some(p.audio_transport_stats())}}
+}
+
+pub fn sanitize_dll_video_limits(max_bitrate_bps: i32, max_framerate: i32) -> (i32, i32) {
+    (
+        max_bitrate_bps.clamp(100_000, 10_000_000),
+        max_framerate.clamp(1, 60),
+    )
 }
 
 pub fn is_valid_audio_sample_count(num_samples: usize) -> bool {
@@ -512,5 +529,23 @@ mod tests {
         assert!(is_valid_audio_sample_count(1920)); // 40ms @ 48kHz mono = 1920 i16 samples (3840 bytes)
         assert!(is_valid_audio_sample_count(9600)); // 200ms max
         assert!(!is_valid_audio_sample_count(10560));
+    }
+
+    #[test]
+    fn test_sanitize_dll_video_limits_prevents_width_height_misuse() {
+        // Passing (1280, 720) by mistake must never cap WebRTC to 1.28 kbps / 720 fps.
+        assert_eq!(sanitize_dll_video_limits(1280, 720), (100_000, 60));
+        assert_eq!(sanitize_dll_video_limits(2_000_000, 8), (2_000_000, 8));
+        assert_eq!(sanitize_dll_video_limits(0, 0), (100_000, 1));
+    }
+
+    #[test]
+    #[ignore = "requires local SkydiveRTC.dll installation"]
+    fn live_dll_configure_video_limits_smoke() {
+        let (peer, _rx) = DllRtcPeer::new().expect("load SkydiveRTC.dll");
+        assert!(
+            peer.configure_video_limits(2_000_000, 8),
+            "skydive_rtc_configure_video(2_000_000, 8) should return true"
+        );
     }
 }

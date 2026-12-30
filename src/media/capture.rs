@@ -973,9 +973,18 @@ fn official_ffmpeg_gop(fps: u32) -> u32 {
     fps.clamp(1, 30)
 }
 
+const DLL_RTC_MAX_BITRATE_BPS: i32 = 2_000_000;
 const DLL_MF_DEFAULT_BPS: u32 = 950_000;
 const DLL_MF_MIN_BPS: u32 = 300_000;
-const DLL_MF_MAX_BPS: u32 = 1_350_000;
+const DLL_MF_MAX_BPS: u32 = 1_500_000;
+const DLL_PLI_COOLDOWN_MS: u64 = 750;
+
+/// Returns `true` when an RTCP PLI request should trigger a forced IDR frame.
+/// Enforces a minimum cooldown after the previous IDR so duplicate in-flight PLIs
+/// arriving within one RTT cannot trigger back-to-back multi-100KB IDR storms.
+pub fn should_honor_pli(pli: bool, last_idr_elapsed_ms: Option<u64>) -> bool {
+    pli && last_idr_elapsed_ms.is_none_or(|ms| ms >= DLL_PLI_COOLDOWN_MS)
+}
 
 /// Computes a smooth, congestion-safe target H.264 encoder bitrate (bps) from
 /// `SkydiveRTC.dll::skydive_rtc_video_bitrate()` while reserving 20% headroom for
@@ -1087,7 +1096,16 @@ impl CapturePipeline {
                 ffmpeg
             ),
         );
-        rtc.configure_video(width, height);
+        let rtc_cfg_ok = rtc.configure_video_limits(DLL_RTC_MAX_BITRATE_BPS, fps.clamp(1, 30) as i32);
+        logx::info(
+            "VIDEO",
+            &format!(
+                "Configured WebRTC video limits: max_bitrate={}kbps max_fps={} ok={}",
+                DLL_RTC_MAX_BITRATE_BPS / 1000,
+                fps.clamp(1, 30),
+                rtc_cfg_ok
+            ),
+        );
 
         let fps_str = fps.max(1).to_string();
         // 1.0s GOP (e.g. 8 frames @ 8fps) + VBV-capped CRF keeps bitrate bounded on static
@@ -1476,11 +1494,12 @@ impl CapturePipeline {
                 return;
             }
 
-            rtc.configure_video(width, height);
+            let rtc_cfg_ok =
+                rtc.configure_video_limits(DLL_RTC_MAX_BITRATE_BPS, fps.clamp(1, 30) as i32);
             logx::info(
                 "VIDEO",
                 &format!(
-                    "Starting {}x{}@{}fps in-process MF H.264 stream (src {}x{}, mode={}, init={}kbps, gop={}f)",
+                    "Starting {}x{}@{}fps in-process MF H.264 stream (src {}x{}, mode={}, init={}kbps, gop={}f, rtc_max={}kbps@{}fps ok={})",
                     width,
                     height,
                     fps,
@@ -1488,7 +1507,10 @@ impl CapturePipeline {
                     src_h,
                     if hwnd_addr.is_some() { "PrintWindow" } else { "Desktop" },
                     cur_bps / 1000,
-                    gop_frames
+                    gop_frames,
+                    DLL_RTC_MAX_BITRATE_BPS / 1000,
+                    fps.clamp(1, 30),
+                    rtc_cfg_ok
                 ),
             );
 
@@ -1496,10 +1518,12 @@ impl CapturePipeline {
             let mut first = true;
             let mut force_next_idr = true;
             let mut seq: u64 = 0;
+            let mut last_idr_at: Option<Instant> = None;
             let mut last_bwe_check = Instant::now();
             let mut last_telemetry = Instant::now();
             let mut telemetry_bytes: u64 = 0;
             let mut telemetry_frames: u64 = 0;
+            let mut telemetry_max_idr_bytes: usize = 0;
 
             while !stop.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
@@ -1582,8 +1606,12 @@ impl CapturePipeline {
                         if pli {
                             pr.fetch_add(1, Ordering::Relaxed);
                         }
+                        let pli_allowed = should_honor_pli(
+                            pli,
+                            last_idr_at.map(|t| t.elapsed().as_millis() as u64),
+                        );
                         let want_idr = force_next_idr
-                            || pli
+                            || pli_allowed
                             || force_keyframe.swap(false, Ordering::AcqRel);
                         match enc.encode(bgr, want_idr) {
                             Ok(au) => {
@@ -1606,11 +1634,15 @@ impl CapturePipeline {
                                         rec.record_video_au(&hdr, &body, width, height, is_idr, false);
                                     }
                                     fp.fetch_add(1, Ordering::Relaxed);
+                                    let frame_bytes = hdr.len() + body.len();
                                     if is_idr {
                                         kp.fetch_add(1, Ordering::Relaxed);
+                                        last_idr_at = Some(push_inst);
+                                        telemetry_max_idr_bytes =
+                                            telemetry_max_idr_bytes.max(frame_bytes);
                                     }
-                                    telemetry_bytes = telemetry_bytes
-                                        .saturating_add((hdr.len() + body.len()) as u64);
+                                    telemetry_bytes =
+                                        telemetry_bytes.saturating_add(frame_bytes as u64);
                                     telemetry_frames = telemetry_frames.saturating_add(1);
                                 }
                             }
@@ -1651,11 +1683,12 @@ impl CapturePipeline {
                     logx::info(
                         "VIDEO",
                         &format!(
-                            "MF H.264 30s: fps={:.1} out={}kbps target={}kbps bwe={}kbps kf={} pli={}",
+                            "MF H.264 30s: fps={:.1} out={}kbps target={}kbps bwe={}kbps max_idr={}KB kf={} pli={}",
                             telemetry_frames as f64 / dt,
                             out_kbps,
                             cur_bps / 1000,
                             bwe_kbps,
+                            telemetry_max_idr_bytes / 1024,
                             kp.load(Ordering::Relaxed),
                             pr.load(Ordering::Relaxed),
                         ),
@@ -1663,6 +1696,7 @@ impl CapturePipeline {
                     last_telemetry = Instant::now();
                     telemetry_bytes = 0;
                     telemetry_frames = 0;
+                    telemetry_max_idr_bytes = 0;
                 }
 
                 let elapsed = t0.elapsed();
@@ -2242,10 +2276,20 @@ mod tests {
         // Severe congestion drops quickly to 80% of BWE (floored at 300 kbps)
         assert_eq!(compute_adaptive_dll_bitrate(500_000, 950_000), 400_000);
         assert_eq!(compute_adaptive_dll_bitrate(150_000, 950_000), 300_000);
-        // High BWE caps safely at 1,350 kbps (never explodes to 4–5 Mbps)
-        assert_eq!(compute_adaptive_dll_bitrate(5_000_000, 950_000), 1_350_000);
+        // High BWE caps safely at 1,500 kbps (never explodes to 4–5 Mbps)
+        assert_eq!(compute_adaptive_dll_bitrate(5_000_000, 950_000), 1_500_000);
         // Small upward jitter within hysteresis threshold does not thrash encoder
         assert_eq!(compute_adaptive_dll_bitrate(1_250_000, 950_000), 950_000);
+    }
+
+    #[test]
+    fn test_pli_cooldown_prevents_back_to_back_idr_storm() {
+        assert!(!should_honor_pli(false, None));
+        assert!(should_honor_pli(true, None));
+        assert!(!should_honor_pli(true, Some(125)));
+        assert!(!should_honor_pli(true, Some(749)));
+        assert!(should_honor_pli(true, Some(750)));
+        assert!(should_honor_pli(true, Some(1500)));
     }
 }
 

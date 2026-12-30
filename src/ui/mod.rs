@@ -436,6 +436,7 @@ struct AppState {
     edit_visible: bool,
     d2d: Option<D2dSurface>,
     started_at: std::time::Instant,
+    auto_reconnect_times: std::collections::VecDeque<std::time::Instant>,
 }
 
 impl AppState {
@@ -925,11 +926,13 @@ impl AppState {
                 text
             };
             restore_external_foreground();
+            self.auto_reconnect_times.clear();
             self.start_session(prompt);
         }
     }
 
     fn on_action_button(&mut self) {
+        self.auto_reconnect_times.clear();
         if self.is_active() {
             self.stop_session_internal();
             self.phase = UiPhase::Finished("已停止会话".to_string());
@@ -945,13 +948,51 @@ impl AppState {
     }
 
     fn on_retry(&mut self) {
+        self.auto_reconnect_times.clear();
         let prompt = self.last_prompt.clone();
         self.start_session(prompt);
     }
 
     fn on_reconnect_live(&mut self) {
+        self.auto_reconnect_times.clear();
         logx::info("UI", "User requested 1-click live reconnect from stall banner");
         self.start_session(String::new());
+    }
+
+    fn on_auto_reconnect(&mut self, reason: String) {
+        let now = std::time::Instant::now();
+        while self
+            .auto_reconnect_times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > std::time::Duration::from_secs(180))
+        {
+            self.auto_reconnect_times.pop_front();
+        }
+        if self.auto_reconnect_times.len() >= 3 {
+            logx::warn(
+                "UI",
+                &format!(
+                    "Auto-reconnect budget exhausted (3 in 180s); stopping auto-retry ({})",
+                    reason
+                ),
+            );
+            self.session = None;
+            self.ui_rx = None;
+            self.phase =
+                UiPhase::Error("连接反复中断，请检查网络或代理节点后点击 Retry".to_string());
+            self.dirty = true;
+            return;
+        }
+        self.auto_reconnect_times.push_back(now);
+        let attempt = self.auto_reconnect_times.len();
+        logx::info(
+            "UI",
+            &format!("Seamless auto-reconnect #{}/3: {}", attempt, reason),
+        );
+        self.start_session(String::new());
+        self.phase = UiPhase::Connecting(reason);
+        self.dirty = true;
+        self.render();
     }
 
     fn on_toggle_mic(&mut self) {
@@ -1007,6 +1048,7 @@ impl AppState {
                 drained.push(ev);
             }
         }
+        let mut pending_auto_reconnect: Option<String> = None;
         for ev in drained {
             match ev {
                 UiEvent::Connecting(msg) => {
@@ -1113,6 +1155,9 @@ impl AppState {
                         }
                     }
                 }
+                UiEvent::AutoReconnect(reason) => {
+                    pending_auto_reconnect = Some(reason);
+                }
                 UiEvent::TerminalNotice { message, received } => {
                     if let UiPhase::Live {
                         safety_checking,
@@ -1158,6 +1203,9 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+        }
+        if let Some(reason) = pending_auto_reconnect {
+            self.on_auto_reconnect(reason);
         }
     }
 
@@ -2240,6 +2288,7 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             edit_visible: true,
             d2d: D2dSurface::new(win_w, win_h).ok(),
             started_at: std::time::Instant::now(),
+            auto_reconnect_times: std::collections::VecDeque::new(),
         });
 
         state.install_tray_icon();

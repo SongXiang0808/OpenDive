@@ -450,6 +450,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
                 UiEvent::AiMessage(m) => logx::info("AI", &m),
                 UiEvent::StallWarning(Some(m)) => logx::warn("STATE", &m),
                 UiEvent::StallWarning(None) => logx::info("STATE", "Server activity resumed"),
+                UiEvent::AutoReconnect(m) => logx::warn("STATE", &format!("AutoReconnect: {}", m)),
                 UiEvent::TerminalNotice{message,received}=>{
                     logx::info("STATE",&message);
                     received.store(true,std::sync::atomic::Ordering::Release);

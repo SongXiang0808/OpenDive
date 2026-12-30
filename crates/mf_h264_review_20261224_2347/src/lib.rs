@@ -48,6 +48,12 @@ impl Encoder {
             codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount,&ui4(0)).at("codec_no_bframes")?;
             codec.SetValue(&CODECAPI_AVEncMPVGOPSize,&ui4(gop_frames.clamp(4,300))).at("codec_gop")?;
             let _=codec.SetValue(&CODECAPI_AVEncNumWorkerThreads,&ui4(1));
+            // Bound forced-IDR bursts with CBR + tight VBV buffer so PLI keyframes never spike to 100+ KB
+            // and saturate residential proxy/TURN links. Best-effort because some MFTs ignore optional knobs.
+            let _=codec.SetValue(&CODECAPI_AVEncCommonRateControlMode,&ui4(eAVEncCommonRateControlMode_CBR.0 as u32));
+            let _=codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate,&ui4(bitrate));
+            let _=codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate,&ui4(bitrate.saturating_mul(5)/4));
+            let _=codec.SetValue(&CODECAPI_AVEncCommonBufferSize,&ui4((bitrate/16).max(32_768)));
             let media=|sub:&GUID|->R<IMFMediaType>{
                 let t=MFCreateMediaType().at("media_type")?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video).at("media_major")?;
@@ -78,7 +84,12 @@ impl Encoder {
     }
     pub fn set_bitrate(&mut self,bitrate:u32)->R<()>{
         if !(200_000..=4_000_000).contains(&bitrate){return Err("encoder_bitrate_bound".into())}
-        unsafe{self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate,&ui4(bitrate)).at("codec_set_bitrate")}
+        unsafe{
+            self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate,&ui4(bitrate)).at("codec_set_bitrate")?;
+            let _=self.codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate,&ui4(bitrate.saturating_mul(5)/4));
+            let _=self.codec.SetValue(&CODECAPI_AVEncCommonBufferSize,&ui4((bitrate/16).max(32_768)));
+            Ok(())
+        }
     }
     pub fn encode(&mut self,bgr:&[u8],force:bool)->R<Frame>{
         bgr_nv12(bgr,self.w,self.h,&mut self.nv12)?;
@@ -124,6 +135,7 @@ impl Drop for Encoder{fn drop(&mut self){unsafe{let _=self.mft.ProcessMessage(MF
     for y in 0..720{for x in 0..1280{let o=(y*1280+x)*3;bgr[o]=(x%251) as u8;bgr[o+1]=(y%251) as u8;bgr[o+2]=((x+y)%251) as u8;}}
     let t0=std::time::Instant::now();
     let f0=enc.encode(&bgr,true).unwrap();
+    let f1=enc.encode(&bgr,false).unwrap();
     assert!(f0.key);
     let nt0=nal_types(&f0.annexb);
     let nt1=nal_types(&f1.annexb);
