@@ -423,6 +423,8 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
                 UiEvent::SafetyBlocked(msg) => logx::warn("SAFETY", &msg),
                 UiEvent::ActionUpdate(a) => logx::info("ACTION", &a),
                 UiEvent::AiMessage(m) => logx::info("AI", &m),
+                UiEvent::StallWarning(Some(m)) => logx::warn("STATE", &m),
+                UiEvent::StallWarning(None) => logx::info("STATE", "Server activity resumed"),
                 UiEvent::TerminalNotice{message,received}=>{
                     logx::info("STATE",&message);
                     received.store(true,std::sync::atomic::Ordering::Release);

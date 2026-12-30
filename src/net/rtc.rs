@@ -53,13 +53,17 @@ unsafe extern "C" fn on_cb1(ctx: *mut c_void, flag: bool) {
     }
     let shared = &*(ctx as *const RtcShared);
     if flag {
-        shared.dc_open.store(true, Ordering::SeqCst);
+        if !shared.dc_open.swap(true, Ordering::SeqCst) {
+            logx::info("RTC", "DataChannel opened (cb1)");
+        }
     } else {
         shared.gather_done.store(true, Ordering::SeqCst);
     }
 }
 
-unsafe extern "C" fn on_cb2(_ctx: *mut c_void) {}
+unsafe extern "C" fn on_cb2(_ctx: *mut c_void) {
+    logx::warn("RTC", "SkydiveRTC cb2 callback signaled");
+}
 
 unsafe extern "C" fn on_cb3(ctx: *mut c_void, ptr: *const u8, len: usize) {
     if ctx.is_null() {
@@ -76,14 +80,23 @@ unsafe extern "C" fn on_cb3(ctx: *mut c_void, ptr: *const u8, len: usize) {
     shared.emit(RtcEvent::DataMessage(text));
 }
 
-unsafe extern "C" fn on_cb4(_ctx: *mut c_void) {}
+unsafe extern "C" fn on_cb4(_ctx: *mut c_void) {
+    logx::warn("RTC", "SkydiveRTC cb4 callback signaled");
+}
 
 unsafe extern "C" fn on_cb5(ctx: *mut c_void, connected: bool) {
     if ctx.is_null() {
         return;
     }
     let shared = &*(ctx as *const RtcShared);
-    shared.pc_connected.store(connected, Ordering::SeqCst);
+    let prev = shared.pc_connected.swap(connected, Ordering::SeqCst);
+    if prev != connected {
+        if connected {
+            logx::info("RTC", "PeerConnection connected (cb5)");
+        } else {
+            logx::warn("RTC", "PeerConnection disconnected (cb5)");
+        }
+    }
 }
 
 unsafe extern "C" fn on_stats(ctx: *mut c_void, ptr: *const u8) {

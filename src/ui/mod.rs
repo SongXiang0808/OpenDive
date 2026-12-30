@@ -220,6 +220,7 @@ enum NoticeStyle {
     Neutral,
     Connecting,
     LiveTask,
+    StallWarning,
     SafetyChecking,
     SafetyBlocked,
     Error,
@@ -237,6 +238,8 @@ enum UiPhase {
         rtt_ms: f64,
         safety_checking: bool,
         safety_blocked: Option<String>,
+        stall_warning: Option<String>,
+        stall_dismissed: bool,
     },
     Finished(String),
     Error(String),
@@ -389,6 +392,8 @@ impl AppState {
                 rtt_ms,
                 safety_checking,
                 safety_blocked,
+                stall_warning,
+                ..
             } => {
                 if *safety_checking {
                     return Some((
@@ -403,6 +408,14 @@ impl AppState {
                         NoticeStyle::SafetyBlocked,
                         blocked.clone(),
                         Some("审核"),
+                        true,
+                    ));
+                }
+                if let Some(ref stall) = stall_warning {
+                    return Some((
+                        NoticeStyle::StallWarning,
+                        stall.clone(),
+                        Some("重连"),
                         true,
                     ));
                 }
@@ -761,6 +774,11 @@ impl AppState {
         self.start_session(prompt);
     }
 
+    fn on_reconnect_live(&mut self) {
+        logx::info("UI", "User requested 1-click live reconnect from stall banner");
+        self.start_session(String::new());
+    }
+
     fn on_toggle_mic(&mut self) {
         let next = !self.mic_enabled.load(Ordering::Relaxed);
         self.mic_enabled.store(next, Ordering::Relaxed);
@@ -829,6 +847,8 @@ impl AppState {
                         rtt_ms: 0.0,
                         safety_checking: false,
                         safety_blocked: None,
+                        stall_warning: None,
+                        stall_dismissed: false,
                     };
                     self.dirty = true;
                 }
@@ -884,6 +904,28 @@ impl AppState {
                     if let UiPhase::Live { ai_message, .. } = &mut self.phase {
                         *ai_message = msg;
                         self.dirty = true;
+                    }
+                }
+                UiEvent::StallWarning(opt) => {
+                    if let UiPhase::Live {
+                        stall_warning,
+                        stall_dismissed,
+                        ..
+                    } = &mut self.phase
+                    {
+                        match opt {
+                            Some(msg) => {
+                                if !*stall_dismissed {
+                                    *stall_warning = Some(msg);
+                                    self.dirty = true;
+                                }
+                            }
+                            None => {
+                                *stall_warning = None;
+                                *stall_dismissed = false;
+                                self.dirty = true;
+                            }
+                        }
                     }
                 }
                 UiEvent::TerminalNotice { message, received } => {
@@ -996,6 +1038,13 @@ impl AppState {
                     (78, 178, 250),
                     (236, 242, 250),
                 ),
+                NoticeStyle::StallWarning => {
+                    if pal.dark {
+                        ((46, 36, 20), (32, 25, 14), (224, 152, 38), (254, 240, 202))
+                    } else {
+                        ((255, 251, 235), (254, 243, 199), (245, 158, 11), (120, 53, 15))
+                    }
+                }
                 NoticeStyle::Error => {
                     if pal.dark {
                         ((44, 28, 34), (32, 21, 26), (190, 68, 78), (252, 224, 226))
@@ -1092,6 +1141,11 @@ impl AppState {
                     draw_circle_aa(&mut self.canvas, w, h, icx, icy, (5.8 + pulse * 1.8) * s, 52, 211, 153, 0.26);
                     draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.0 * s, 52, 211, 153, 1.0);
                 }
+                NoticeStyle::StallWarning => {
+                    let pulse = 0.5 + 0.5 * ((self.anim_tick as f32) * 0.28).sin();
+                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, (6.0 + pulse * 2.0) * s, 245, 158, 11, 0.30);
+                    draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.2 * s, 251, 191, 36, 1.0);
+                }
                 NoticeStyle::Neutral => {
                     draw_circle_aa(&mut self.canvas, w, h, icx, icy, 4.0 * s, 148, 163, 184, 0.95);
                 }
@@ -1150,7 +1204,10 @@ impl AppState {
                 cur_right -= bw;
                 let by = BOT_Y + (BOT_H - bh) * 0.5;
                 action_rect = RectF { x: cur_right, y: by, w: bw, h: bh };
-                let is_primary = matches!(style, NoticeStyle::Error | NoticeStyle::SafetyBlocked);
+                let is_primary = matches!(
+                    style,
+                    NoticeStyle::Error | NoticeStyle::SafetyBlocked | NoticeStyle::StallWarning
+                );
                 let (bg, fg) = if is_primary {
                     (
                         if self.hover == Hit::NoticeAction { pal.accent_hover } else { pal.accent },
@@ -1749,6 +1806,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     rtt_ms: 42.0,
                     safety_checking: false,
                     safety_blocked: None,
+                    stall_warning: None,
+                    stall_dismissed: false,
                 },
                 Some("safety") => UiPhase::Live {
                     status: "Live · Skydive".to_string(),
@@ -1758,6 +1817,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     rtt_ms: 48.0,
                     safety_checking: false,
                     safety_blocked: Some("高危删除操作需要人工审核，当前未执行".to_string()),
+                    stall_warning: None,
+                    stall_dismissed: false,
                 },
                 Some("checking") => UiPhase::Live {
                     status: "Live".to_string(),
@@ -1767,6 +1828,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
                     rtt_ms: 48.0,
                     safety_checking: true,
                     safety_blocked: None,
+                    stall_warning: None,
+                    stall_dismissed: false,
                 },
                 _ => UiPhase::Idle,
             }
@@ -2068,8 +2131,18 @@ unsafe extern "system" fn main_wnd_proc(
                 Hit::Mic => st.on_toggle_mic(),
                 Hit::NoticeDismiss => {
                     match &mut st.phase {
-                        UiPhase::Live { safety_blocked, .. } => {
-                            *safety_blocked = None;
+                        UiPhase::Live {
+                            safety_blocked,
+                            stall_warning,
+                            stall_dismissed,
+                            ..
+                        } => {
+                            if safety_blocked.is_some() {
+                                *safety_blocked = None;
+                            } else if stall_warning.is_some() {
+                                *stall_warning = None;
+                                *stall_dismissed = true;
+                            }
                         }
                         UiPhase::Finished(_) => {
                             st.phase = UiPhase::Idle;
@@ -2083,6 +2156,9 @@ unsafe extern "system" fn main_wnd_proc(
                     UiPhase::Error(_) => st.on_retry(),
                     UiPhase::Live { safety_blocked: Some(_), .. } => {
                         st.on_open_panel();
+                    }
+                    UiPhase::Live { stall_warning: Some(_), .. } => {
+                        st.on_reconnect_live();
                     }
                     UiPhase::Live { .. } => {
                         popups::open_task_notes_window(st.shared.clone());

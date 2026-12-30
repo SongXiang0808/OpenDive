@@ -39,6 +39,7 @@ pub enum UiEvent {
     SafetyBlocked(String),
     ActionUpdate(String),
     AiMessage(String),
+    StallWarning(Option<String>),
     TerminalNotice{message:String,received:Arc<AtomicBool>},
     Stats {
         rtt_ms: f64,
@@ -293,9 +294,57 @@ fn prepare_official_offer(
     }
 }
 
+fn should_warn_dc_stall(
+    active_task: bool,
+    dc_silence_s: u64,
+    pending_user_s: Option<u64>,
+) -> bool {
+    (active_task && dc_silence_s >= 25)
+        || (dc_silence_s >= 16 && pending_user_s.is_some_and(|s| s >= 16))
+}
+
+fn update_active_task_from_memory(active_task_running: &mut bool, res: &MemoryHandleResult) {
+    if res.task_deltas.is_empty() {
+        return;
+    }
+    if res
+        .task_deltas
+        .iter()
+        .any(|d| !d.deleted && d.state.as_deref() == Some("active"))
+    {
+        *active_task_running = true;
+    } else if res.task_deltas.iter().all(|d| {
+        d.deleted
+            || matches!(
+                d.state.as_deref(),
+                Some("done" | "completed" | "paused" | "cancelled" | "failed")
+            )
+    }) {
+        *active_task_running = false;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_should_warn_dc_stall_thresholds() {
+    // Idle session without pending user turn never warns.
+    assert!(!should_warn_dc_stall(false, 120, None));
+    // Active task below threshold (e.g. normal 8-17s pause) does not warn.
+    assert!(!should_warn_dc_stall(true, 17, None));
+    assert!(!should_warn_dc_stall(true, 24, None));
+    // Active task silent for >= 25s warns.
+    assert!(should_warn_dc_stall(true, 25, None));
+    // Pending user speech/text silent for >= 16s warns even if no task is marked active.
+    assert!(!should_warn_dc_stall(false, 15, Some(15)));
+    assert!(!should_warn_dc_stall(false, 10, Some(20)));
+    assert!(should_warn_dc_stall(false, 16, Some(16)));
+    assert!(should_warn_dc_stall(true, 18, Some(16)));
+}
+
 fn dispatch_memory_result(
     res: &MemoryHandleResult,
     rtc: &RtcPeer,
+    recorder: &Option<Arc<SessionRecorder>>,
     shared_state: &SharedAppState,
     emit: &impl Fn(UiEvent),
 ) -> bool {
@@ -321,31 +370,59 @@ fn dispatch_memory_result(
         }
     }
     if let Some(rev) = res.committed_revision {
-        logx::info(
-            "MEM",
-            &format!(
-                "Committed revision={} (task_deltas={}, ok={})",
-                rev,
-                res.task_deltas.len(),
-                all_ok
-            ),
+        if let Some(ref rec) = recorder {
+            rec.record_event(
+                "rtc.send",
+                json!({
+                    "ok": all_ok,
+                    "type": "memory.updated",
+                    "revision": rev,
+                    "task_deltas": res.task_deltas.len(),
+                }),
+            );
+        }
+        let msg = format!(
+            "Committed revision={} (task_deltas={}, ok={})",
+            rev,
+            res.task_deltas.len(),
+            all_ok
         );
+        if all_ok {
+            logx::info("MEM", &msg);
+        } else {
+            logx::warn("MEM", &format!("{} [DataChannel send failed]", msg));
+        }
     }
     if res.deferred_initial_page {
         logx::info("MEM", "Deferred initial history page until first memory.update");
     }
     if res.sent_history_page {
-        logx::info(
-            "MEM",
-            &format!(
-                "Sent history page (rev={}, page={}, binary_chunks={}, json_chunks={}, ok={})",
-                res.page_rev.unwrap_or(0),
-                res.page_index.unwrap_or(0),
-                binary_chunks,
-                json_chunks,
-                all_ok
-            ),
+        if let Some(ref rec) = recorder {
+            rec.record_event(
+                "rtc.send",
+                json!({
+                    "ok": all_ok,
+                    "type": "memory.history.page",
+                    "revision": res.page_rev.unwrap_or(0),
+                    "page": res.page_index.unwrap_or(0),
+                    "binary_chunks": binary_chunks,
+                    "json_chunks": json_chunks,
+                }),
+            );
+        }
+        let msg = format!(
+            "Sent history page (rev={}, page={}, binary_chunks={}, json_chunks={}, ok={})",
+            res.page_rev.unwrap_or(0),
+            res.page_index.unwrap_or(0),
+            binary_chunks,
+            json_chunks,
+            all_ok
         );
+        if all_ok {
+            logx::info("MEM", &msg);
+        } else {
+            logx::warn("MEM", &format!("{} [DataChannel send failed]", msg));
+        }
     }
     if !res.task_deltas.is_empty() {
         let mut latest_label: Option<String> = None;
@@ -939,6 +1016,7 @@ pub async fn run_session(
     let mut memory_draft: Option<String> = None;
     let mut sent_history_page = false;
     let mut memory_deadline: Option<tokio::time::Instant> = None;
+    let mut active_task_running = false;
     let mut epoch_protocol=false;
     let mut terminal_protocol=false;
     let mut delivery_protocol=false;
@@ -976,7 +1054,14 @@ pub async fn run_session(
                                                     + Duration::from_secs(3),
                                             );
                                         }
-                                        if dispatch_memory_result(&res, &rtc, &shared_state, &emit)
+                                        update_active_task_from_memory(&mut active_task_running, &res);
+                                        if dispatch_memory_result(
+                                            &res,
+                                            &rtc,
+                                            &recorder,
+                                            &shared_state,
+                                            &emit,
+                                        )
                                         {
                                             sent_history_page = true;
                                             memory_deadline = None;
@@ -1080,6 +1165,17 @@ pub async fn run_session(
                             return summary;
                         }
                         _ => {}
+                    }
+                } else {
+                    logx::warn(
+                        "RTC",
+                        &format!(
+                            "Non-JSON DataChannel payload before session.created ({} bytes)",
+                            txt.len()
+                        ),
+                    );
+                    if let Some(ref rec) = recorder {
+                        rec.record_event("rtc.recv_non_json", json!({ "bytes": txt.len() }));
                     }
                 }
             }
@@ -1667,6 +1763,17 @@ pub async fn run_session(
     let mut finish_tick=tokio::time::interval(Duration::from_millis(40));
     let mut prev_esc_down = false;
     let mut last_esc_tap: Option<Instant> = None;
+    let mut last_server_dc_at = Instant::now();
+    let mut pending_user_turn_at: Option<Instant> = None;
+    let mut speech_streak: u32 = 0;
+    let mut last_speech_frames: u64 = mic
+        .as_ref()
+        .map(|m| m.observation_stats().rms_ge_015_frames)
+        .unwrap_or(0);
+    let mut stall_warned = false;
+    let mut last_stall_update_at: Option<Instant> = None;
+    let mut pc_was_connected = rtc.shared().pc_connected.load(Ordering::Relaxed);
+    let mut pc_disconnected_at: Option<Instant> = None;
     let deadline = cfg
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
@@ -1712,7 +1819,13 @@ pub async fn run_session(
                 if let Some(ref mut mem) = active_memory {
                     match mem.flush_initial_page() {
                         Ok(res) => {
-                            let _ = dispatch_memory_result(&res, &rtc, &shared_state, &emit);
+                            let _ = dispatch_memory_result(
+                                &res,
+                                &rtc,
+                                &recorder,
+                                &shared_state,
+                                &emit,
+                            );
                         }
                         Err(e) => logx::warn("MEM", &format!("Initial page flush failed: {}", e)),
                     }
@@ -1793,6 +1906,25 @@ pub async fn run_session(
                 prev_esc_down = down;
             }
             _ = ctx_tick.tick() => {
+                if cfg.interactive && !is_custom_webrtc && cfg.enable_mic && mic_enabled.load(Ordering::Relaxed) {
+                    let cur_speech_frames = mic
+                        .as_ref()
+                        .map(|m| m.observation_stats().rms_ge_015_frames)
+                        .unwrap_or(0);
+                    let delta_speech = cur_speech_frames.saturating_sub(last_speech_frames);
+                    last_speech_frames = cur_speech_frames;
+                    let lvl = f32::from_bits(mic_level.load(Ordering::Relaxed));
+                    if delta_speech >= 8 || lvl >= 0.10 {
+                        speech_streak = speech_streak.saturating_add(1);
+                        if speech_streak >= 2 {
+                            pending_user_turn_at.get_or_insert_with(Instant::now);
+                        }
+                    } else {
+                        speech_streak = 0;
+                    }
+                } else {
+                    speech_streak = 0;
+                }
                 let mut ctx_val = snapshot_desktop_context(src_ox, src_oy, src_w, src_h);
                 // Compare window state ignoring sub-pixel cursor jitter so we only log/send on real window/title/state change!
                 // UIA is read-only here. A slow provider must never delay input or media.
@@ -1871,6 +2003,102 @@ pub async fn run_session(
                     frames_sent: st.frames_sent,
                     bytes_sent: st.bytes_sent,
                 });
+
+                let pc_conn = rtc.shared().pc_connected.load(Ordering::Relaxed);
+                let dc_open = rtc.shared().dc_open.load(Ordering::Relaxed);
+                if pc_conn {
+                    pc_was_connected = true;
+                    pc_disconnected_at = None;
+                } else if pc_was_connected {
+                    let since = *pc_disconnected_at.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(8) {
+                        logx::warn(
+                            "RTC",
+                            &format!(
+                                "PeerConnection stayed disconnected for {}s (dc_open={}, rtt_ms={:.1}, frames_sent={})",
+                                since.elapsed().as_secs(),
+                                dc_open,
+                                st.rtt_ms,
+                                st.frames_sent
+                            ),
+                        );
+                        if let Some(ref rec) = recorder {
+                            rec.record_event(
+                                "rtc.pc_disconnected_timeout",
+                                json!({
+                                    "disconnected_s": since.elapsed().as_secs(),
+                                    "dc_open": dc_open,
+                                    "rtt_ms": st.rtt_ms,
+                                    "frames_sent": st.frames_sent,
+                                }),
+                            );
+                        }
+                        let msg = "WebRTC 连接已中断，请点击 Retry 重连".to_string();
+                        summary.error = Some(msg.clone());
+                        emit(UiEvent::Error(msg));
+                        break;
+                    }
+                }
+
+                if cfg.interactive && !is_custom_webrtc {
+                    let dc_silence_s = last_server_dc_at.elapsed().as_secs();
+                    let pending_user_s = pending_user_turn_at.map(|t| t.elapsed().as_secs());
+                    if should_warn_dc_stall(active_task_running, dc_silence_s, pending_user_s) {
+                        if !stall_warned {
+                            stall_warned = true;
+                            last_stall_update_at = Some(Instant::now());
+                            let mem_rev = active_memory.as_ref().map(|m| m.revision());
+                            let mic_queued = mic
+                                .as_ref()
+                                .map(|m| m.observation_stats().capture_queued_frames);
+                            logx::warn(
+                                "RTC",
+                                &format!(
+                                    "Server DataChannel silent for {}s (active_task={}, pending_user_s={:?}, pc_connected={}, dc_open={}, rtt_ms={:.1}, frames_sent={}, bytes_sent={}, rev={:?}, mic_queued={:?})",
+                                    dc_silence_s,
+                                    active_task_running,
+                                    pending_user_s,
+                                    pc_conn,
+                                    dc_open,
+                                    st.rtt_ms,
+                                    st.frames_sent,
+                                    st.bytes_sent,
+                                    mem_rev,
+                                    mic_queued,
+                                ),
+                            );
+                            if let Some(ref rec) = recorder {
+                                rec.record_event(
+                                    "rtc.stall_detected",
+                                    json!({
+                                        "dc_silence_s": dc_silence_s,
+                                        "active_task": active_task_running,
+                                        "pending_user_s": pending_user_s,
+                                        "pc_connected": pc_conn,
+                                        "dc_open": dc_open,
+                                        "rtt_ms": st.rtt_ms,
+                                        "frames_sent": st.frames_sent,
+                                        "bytes_sent": st.bytes_sent,
+                                        "memory_revision": mem_rev,
+                                        "mic_queued": mic_queued,
+                                    }),
+                                );
+                            }
+                            emit(UiEvent::StallWarning(Some(format!(
+                                "云端 {}s 无响应 · 点击「重连」恢复",
+                                dc_silence_s
+                            ))));
+                        } else if last_stall_update_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+                        {
+                            last_stall_update_at = Some(Instant::now());
+                            emit(UiEvent::StallWarning(Some(format!(
+                                "云端 {}s 无响应 · 点击「重连」恢复",
+                                dc_silence_s
+                            ))));
+                        }
+                    }
+                }
             }
             Some((turn,generation,start,browser,yes))=review_rx.recv()=>{
                 review_open=false;
@@ -1900,12 +2128,22 @@ pub async fn run_session(
                             cmd_queue.1.notify_all();
                         }
                         let _ = send_typed_input(&rtc, &recorder, trimmed, &emit);
+                        pending_user_turn_at.get_or_insert_with(Instant::now);
                     }
                 }
             }
             ev_opt = tokio::time::timeout(Duration::from_millis(120), rtc_rx.recv()) => {
                 match ev_opt {
                     Ok(Some(RtcEvent::DataMessage(txt))) => {
+                        last_server_dc_at = Instant::now();
+                        pending_user_turn_at = None;
+                        speech_streak = 0;
+                        if stall_warned {
+                            stall_warned = false;
+                            last_stall_update_at = None;
+                            logx::info("RTC", "Server DataChannel activity resumed");
+                            emit(UiEvent::StallWarning(None));
+                        }
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                             let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             if let Some(ref rec) = recorder {
@@ -1929,9 +2167,14 @@ pub async fn run_session(
                                                             + Duration::from_secs(3),
                                                     );
                                                 }
+                                                update_active_task_from_memory(
+                                                    &mut active_task_running,
+                                                    &res,
+                                                );
                                                 if dispatch_memory_result(
                                                     &res,
                                                     &rtc,
+                                                    &recorder,
                                                     &shared_state,
                                                     &emit,
                                                 ) {
@@ -2021,6 +2264,36 @@ pub async fn run_session(
                                         }
                                     }else{None};
                                     let ingested=accumulator.ingest_batch_protocol(&v,epoch_protocol);
+                                    if !ingested.commands.is_empty() {
+                                        let mut saw_terminal_cmd = false;
+                                        let mut saw_non_terminal_cmd = false;
+                                        for rc in &ingested.commands {
+                                            let ct = rc
+                                                .command
+                                                .get("type")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
+                                            if matches!(
+                                                ct,
+                                                "stop"
+                                                    | "computer.stop"
+                                                    | "done"
+                                                    | "computer.done"
+                                                    | "task.finish"
+                                                    | "hangup"
+                                                    | "computer.hangup"
+                                            ) {
+                                                saw_terminal_cmd = true;
+                                            } else if !ct.is_empty() {
+                                                saw_non_terminal_cmd = true;
+                                            }
+                                        }
+                                        if saw_terminal_cmd {
+                                            active_task_running = false;
+                                        } else if saw_non_terminal_cmd {
+                                            active_task_running = true;
+                                        }
+                                    }
                                     if let Some(k)=delivery{
                                         let receive=k.matches_ingested(&ingested);
                                         let receipt=k.receipt(session_id.as_deref().unwrap_or(""),receive,rtc.stats().rtt_ms);
@@ -2362,7 +2635,36 @@ pub async fn run_session(
                                 "computer.inspect.started" => {
                                     logx::info("RTC", "computer.inspect.started");
                                 }
-                                _ => {}
+                                other => {
+                                    if !other.is_empty()
+                                        && !matches!(
+                                            other,
+                                            "telemetry.frame"
+                                                | "input.accepted"
+                                                | "session.updated"
+                                                | "response.done"
+                                        )
+                                    {
+                                        logx::info(
+                                            "RTC",
+                                            &format!("Unhandled server event type={}", other),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            logx::warn(
+                                "RTC",
+                                &format!(
+                                    "Non-JSON DataChannel payload received ({} bytes)",
+                                    txt.len()
+                                ),
+                            );
+                            if let Some(ref rec) = recorder {
+                                rec.record_event(
+                                    "rtc.recv_non_json",
+                                    json!({ "bytes": txt.len() }),
+                                );
                             }
                         }
                     }
