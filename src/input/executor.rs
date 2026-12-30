@@ -63,6 +63,16 @@ impl Drop for PillPassthroughGuard {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum PointerFault{Cancelled,Takeover,Failed(&'static str),Partial(&'static str)}
 type MoveResult=Result<(),PointerFault>; // Ok is Reached, never a cancelled path.
+
+/// Tracks a short-lived borrow of the physical OS cursor while independent CUA pointer mode
+/// injects a Win32 click, scroll, or external desktop drag, so the user's real OS cursor is
+/// immediately restored afterward unless the user physically moved the mouse (> 45 px).
+#[derive(Clone, Copy, Debug)]
+struct BorrowedOsCursor {
+    user_pos: (i32, i32),
+    last_injected_pos: (i32, i32),
+    owned_by_hold: bool,
+}
 #[cfg(test)]
 #[derive(Default)]
 struct PointerTestHooks {
@@ -116,6 +126,8 @@ pub struct CommandExecutor {
     pub interactive_mode: bool,
     /// Active Tier 1 AI annotation drag on `OpenDiveOverlay` (for path or stateful `hold`/`drag` -> `move` -> `release`).
     ai_overlay_drag_active: bool,
+    /// Temporary OS cursor borrow state in independent branded CUA pointer mode.
+    borrowed_os_cursor: Option<BorrowedOsCursor>,
     /// Command ID currently being executed (forwarded to overlay so streaming `begin`/`delta`/`ready` deduplicate).
     pub active_command_id: Option<String>,
 }
@@ -170,8 +182,20 @@ impl CommandExecutor {
             shared_state: None,
             interactive_mode: false,
             ai_overlay_drag_active: false,
+            borrowed_os_cursor: None,
             active_command_id: None,
         }
+    }
+
+    /// Returns `true` when interactive desktop mode operates OpenDive's dedicated branded CUA
+    /// pointer independently from the user's physical OS mouse: free `move` and Tier 1 annotation
+    /// drags never move the real Windows cursor, while OS clicks/scrolls/drags briefly borrow
+    /// the OS cursor and restore it immediately so the two pointers never linger overlapped.
+    fn uses_independent_cua_cursor(&self) -> bool {
+        self.interactive_mode
+            && !self.dry_run
+            && self.target_hwnd.is_none()
+            && self.frame_authority.is_none()
     }
 
     pub fn is_interrupted(&self) -> bool {
@@ -206,9 +230,16 @@ impl CommandExecutor {
         if dist > 135.0 {
             let info = (ex, ey, pt.x, pt.y);
             self.last_injected_screen_pos = None;
+            // Human explicitly took control of the physical mouse — never snap it back.
+            self.borrowed_os_cursor = None;
             self.takeover_coords = Some(info);
             self.release_all();
-            ui::overlay::overlay().clear_cua_cursor();
+            if self.uses_independent_cua_cursor() {
+                let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+                ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
+            } else {
+                ui::overlay::overlay().clear_cua_cursor();
+            }
             return Some(info);
         }
         None
@@ -574,7 +605,12 @@ impl CommandExecutor {
                 let (nx,ny)=match self.checked_xy(cmd){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,None)};
                 if self.frame_authority.is_some(){let p=match self.target_pin((nx,ny),false){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some((nx,ny)))};if let Err(e)=self.verify_point_visual(&p){return self.pointer_failure(e,Some((nx,ny)))}}
                 let speed=read_f64_any(cmd,&["speed","rate"]).filter(|&x|x>=1.0);
-                match self.do_move_with_speed(nx,ny,speed){
+                let move_res = if self.uses_independent_cua_cursor() && self.held_buttons.is_empty() {
+                    self.do_move_virtual_cua(nx, ny, speed)
+                } else {
+                    self.do_move_with_speed(nx, ny, speed)
+                };
+                match move_res {
                     Ok(())=>{
                         if !self.dry_run
                             && self.target_hwnd.is_none()
@@ -593,7 +629,12 @@ impl CommandExecutor {
                 }
             }
             "click" | "double_click" | "right_click" | "middle_click" => {
-                if !self.dry_run && self.target_hwnd.is_none() && cmd.get("x").is_none() && cmd.get("y").is_none() {
+                if !self.dry_run
+                    && self.target_hwnd.is_none()
+                    && !self.uses_independent_cua_cursor()
+                    && cmd.get("x").is_none()
+                    && cmd.get("y").is_none()
+                {
                     self.sync_actual_frame();
                 }
                 let pt=match self.checked_xy(cmd){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,None)};
@@ -618,7 +659,12 @@ impl CommandExecutor {
                             ui::overlay::overlay().classify_ai_target(sx, sy)
                         {
                             if cmd.get("x").is_some() || cmd.get("y").is_some() {
-                                if let Err(e) = self.do_move_with_speed(pt.0, pt.1, None) {
+                                let mr = if self.uses_independent_cua_cursor() {
+                                    self.do_move_virtual_cua(pt.0, pt.1, None)
+                                } else {
+                                    self.do_move_with_speed(pt.0, pt.1, None)
+                                };
+                                if let Err(e) = mr {
                                     return self.pointer_failure(e, Some(pt));
                                 }
                             }
@@ -640,7 +686,20 @@ impl CommandExecutor {
                 }
                 let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
                 if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
-                if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                let borrowed = if self.uses_independent_cua_cursor() {
+                    if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                        if let Err(e) = self.do_move_virtual_cua(pt.0, pt.1, None) {
+                            return self.pointer_failure(e, Some(pt));
+                        }
+                    }
+                    match self.borrow_os_cursor_at(pt.0, pt.1, false) {
+                        Ok(b) => b,
+                        Err(e) => return self.pointer_failure(e, Some(pt)),
+                    }
+                } else {
+                    if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                    false
+                };
                 let mut own_mods=Vec::new();
                 let mut result=Ok(());
                 for &vk in &mod_vks{
@@ -651,6 +710,9 @@ impl CommandExecutor {
                 }
                 if result.is_ok(){result=self.do_click(btn,count,&pin);}
                 for vk in own_mods.into_iter().rev(){if !self.release_key(vk){result=Err(PointerFault::Partial("modifier_release_failed"));}}
+                if borrowed {
+                    self.restore_os_cursor_if_unmoved();
+                }
                 if result.is_ok() && btn=="left" && count==1 && cmd.get("modifiers").is_none(){
                     if let Some(spec)=cmd.get("search_edit"){return self.search_edit(spec,Some(pin.screen))}
                 }
@@ -714,7 +776,20 @@ impl CommandExecutor {
                 }
                 if !self.held_buttons.contains(btn){
                     let pt=(self.cur_x,self.cur_y);let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
-                    if let Err(e)=self.begin_mouse(btn,&pin){return self.pointer_failure(e,Some(pt))}
+                    let borrowed = if self.uses_independent_cua_cursor() {
+                        match self.borrow_os_cursor_at(pt.0, pt.1, true) {
+                            Ok(b) => b,
+                            Err(e) => return self.pointer_failure(e, Some(pt)),
+                        }
+                    } else {
+                        false
+                    };
+                    if let Err(e)=self.begin_mouse(btn,&pin){
+                        if borrowed {
+                            self.restore_os_cursor_if_unmoved();
+                        }
+                        return self.pointer_failure(e,Some(pt));
+                    }
                 }
                 ExecOutcome::ok(format!("drag_hold({})",btn))
             }
@@ -726,10 +801,27 @@ impl CommandExecutor {
                     else{(self.cur_x,self.cur_y)};
                 let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
                 if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
-                if specified||pt!=(self.cur_x,self.cur_y){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                let borrowed = if self.uses_independent_cua_cursor() {
+                    if specified || pt != (self.cur_x, self.cur_y) {
+                        if let Err(e) = self.do_move_virtual_cua(pt.0, pt.1, None) {
+                            return self.pointer_failure(e, Some(pt));
+                        }
+                    }
+                    match self.borrow_os_cursor_at(pt.0, pt.1, false) {
+                        Ok(b) => b,
+                        Err(e) => return self.pointer_failure(e, Some(pt)),
+                    }
+                } else {
+                    if specified||pt!=(self.cur_x,self.cur_y){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                    false
+                };
                 let dx=read_i32_any(cmd,&["dx","delta_x","scroll_x"]).unwrap_or(0).clamp(-32768,32767);
                 let dy=read_i32_any(cmd,&["dy","delta_y","scroll_y"]).unwrap_or(0).clamp(-32768,32767);
-                match self.do_scroll(dx,dy,&pin){Ok(())=>ExecOutcome::ok(format!("scroll(dx={},dy={}@{},{})",dx,dy,self.cur_x,self.cur_y)),Err(e)=>self.pointer_failure(e,Some(pt))}
+                let scroll_res = self.do_scroll(dx, dy, &pin);
+                if borrowed {
+                    self.restore_os_cursor_if_unmoved();
+                }
+                match scroll_res{Ok(())=>ExecOutcome::ok(format!("scroll(dx={},dy={}@{},{})",dx,dy,self.cur_x,self.cur_y)),Err(e)=>self.pointer_failure(e,Some(pt))}
             }
             "text" | "type" => {
                 if cmd["text"].as_str().is_none_or(|s|s.is_empty()||s.chars().any(char::is_control)){
@@ -863,17 +955,28 @@ impl CommandExecutor {
                         )
                     {
                         if cmd.get("x").is_some() || cmd.get("y").is_some() {
-                            if let Err(e) = self.do_move_with_speed(pt.0, pt.1, None) {
+                            let mr = if self.uses_independent_cua_cursor() {
+                                self.do_move_virtual_cua(pt.0, pt.1, None)
+                            } else {
+                                self.do_move_with_speed(pt.0, pt.1, None)
+                            };
+                            if let Err(e) = mr {
                                 return self.pointer_failure(e, Some(pt));
                             }
                         }
                         if ui::overlay::overlay().begin_ai_drag(sx, sy) {
                             self.ai_overlay_drag_active = true;
+                            if self.interactive_mode {
+                                ui::overlay::overlay().update_cua_cursor(sx, sy, Some(true), true);
+                            }
                             if let Some(ms) = explicit_ms {
                                 self.cancellable_sleep(ms.clamp(20, 5000) as u64);
                                 let cancelled = self.is_interrupted();
                                 self.ai_overlay_drag_active = false;
                                 ui::overlay::overlay().end_ai_drag();
+                                if self.interactive_mode {
+                                    ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
+                                }
                                 if cancelled {
                                     return self.pointer_failure(
                                         PointerFault::Partial("cancelled_after_down"),
@@ -887,9 +990,27 @@ impl CommandExecutor {
                 }
                 let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
                 if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
-                if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                let borrowed = if self.uses_independent_cua_cursor() {
+                    if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                        if let Err(e) = self.do_move_virtual_cua(pt.0, pt.1, None) {
+                            return self.pointer_failure(e, Some(pt));
+                        }
+                    }
+                    match self.borrow_os_cursor_at(pt.0, pt.1, true) {
+                        Ok(b) => b,
+                        Err(e) => return self.pointer_failure(e, Some(pt)),
+                    }
+                } else {
+                    if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
+                    false
+                };
                 if !self.held_buttons.contains(btn){
-                    if let Err(e)=self.begin_mouse(btn,&pin){return self.pointer_failure(e,Some(pt));}
+                    if let Err(e)=self.begin_mouse(btn,&pin){
+                        if borrowed {
+                            self.restore_os_cursor_if_unmoved();
+                        }
+                        return self.pointer_failure(e,Some(pt));
+                    }
                 }
                 if let Some(ms)=explicit_ms {
                     self.cancellable_sleep(ms.clamp(20,5000) as u64);
@@ -915,6 +1036,10 @@ impl CommandExecutor {
                         self.ai_overlay_drag_active = false;
                         if !self.dry_run {
                             ui::overlay::overlay().end_ai_drag();
+                            if self.interactive_mode {
+                                let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+                                ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
+                            }
                         }
                         return ExecOutcome::ok("release_annotation(btn=left)".to_string());
                     }
@@ -1080,7 +1205,11 @@ impl CommandExecutor {
                 let target_frame_xy = if has_xy {
                     let pt = self.resolve_xy(cmd, self.cur_x, self.cur_y);
                     if !self.dry_run && !self.custom_safety {
-                        let _ = self.do_move_with_speed(pt.0, pt.1, None);
+                        if self.uses_independent_cua_cursor() {
+                            let _ = self.do_move_virtual_cua(pt.0, pt.1, None);
+                        } else {
+                            let _ = self.do_move_with_speed(pt.0, pt.1, None);
+                        }
                     }
                     Some(pt)
                 } else {
@@ -1380,12 +1509,19 @@ impl CommandExecutor {
             self.ai_overlay_drag_active = false;
             if !self.dry_run {
                 ui::overlay::overlay().end_ai_drag();
+                if self.interactive_mode {
+                    let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+                    ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
+                }
             }
         }
         let keys:Vec<u16>=self.held_keys.iter().copied().collect();
         for vk in keys{if !self.release_key(vk){ok=false;}}
         let btns:Vec<String>=self.held_buttons.iter().cloned().collect();
         for b in btns{if !self.release_mouse(&b){ok=false;}}
+        if self.borrowed_os_cursor.is_some() {
+            self.restore_os_cursor_if_unmoved();
+        }
         ok
     }
 
@@ -1499,6 +1635,159 @@ impl CommandExecutor {
             let Ok(b)=self.checked_xy(cmd)else{return vec![]};pts.extend([cur,b]);
         }
         pts
+    }
+
+    /// Smoothly glides ONLY OpenDive's dedicated branded CUA vector pointer along the exact 125 Hz
+    /// spring/smoothstep curve without moving the user's physical Windows OS cursor (`GetCursorPos`).
+    /// Used for free `move` and Tier 1 annotation drags in interactive desktop sessions so the AI's
+    /// branded pointer never fights or overlaps the user's real mouse.
+    fn do_move_virtual_cua(
+        &mut self,
+        fx: i32,
+        fy: i32,
+        explicit_speed: Option<f64>,
+    ) -> MoveResult {
+        if self.is_interrupted() {
+            return Err(PointerFault::Cancelled);
+        }
+        if fx < 0 || fx >= self.frame_w || fy < 0 || fy >= self.frame_h {
+            return Err(PointerFault::Failed("invalid_frame_coordinate"));
+        }
+        let (x0, y0) = (self.cur_x, self.cur_y);
+        let (sx0, sy0) = self.frame_to_screen(x0, y0);
+        let (sx1, sy1) = self.frame_to_screen(fx, fy);
+        let dist_px = ((sx1 - sx0) as f64).hypot((sy1 - sy0) as f64);
+        let is_dragging = self.ai_overlay_drag_active;
+        let dur_sec = if dist_px < 2.0 {
+            0.0
+        } else {
+            match explicit_speed {
+                Some(spd) if !is_dragging && spd > BALANCED_RATE_PT_PER_S => 0.0,
+                Some(spd) => (dist_px / spd.max(1.0)).clamp(0.016, 1.20),
+                None if is_dragging => (dist_px / BALANCED_RATE_PT_PER_S).clamp(0.024, 0.80),
+                None => {
+                    let d_eff = 600.0 * (1.0 + dist_px / 100.0).ln() / LN_7;
+                    (d_eff / BALANCED_RATE_PT_PER_S).clamp(0.016, 0.20)
+                }
+            }
+        };
+        if dur_sec >= 0.012 {
+            let steps = ((dur_sec / 0.008).ceil() as i32).clamp(2, 120);
+            for s in 1..steps {
+                if self.is_interrupted() {
+                    return Err(PointerFault::Cancelled);
+                }
+                let t = s as f64 / steps as f64;
+                let ease = if is_dragging {
+                    t * t * (3.0 - 2.0 * t)
+                } else {
+                    (1.0 - (1.0 + 7.0 * t) * (-7.0 * t).exp()) / SPRING_NORM
+                };
+                let ix = (x0 as f64 + (fx - x0) as f64 * ease).round() as i32;
+                let iy = (y0 as f64 + (fy - y0) as f64 * ease).round() as i32;
+                self.cur_x = ix;
+                self.cur_y = iy;
+                let (sx, sy) = self.frame_to_screen(ix, iy);
+                if self.ai_overlay_drag_active {
+                    ui::overlay::overlay().update_ai_drag(sx, sy);
+                }
+                ui::overlay::overlay().update_cua_cursor(sx, sy, None, false);
+                #[cfg(not(test))]
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        if self.is_interrupted() {
+            return Err(PointerFault::Cancelled);
+        }
+        self.cur_x = fx;
+        self.cur_y = fy;
+        if self.ai_overlay_drag_active {
+            ui::overlay::overlay().update_ai_drag(sx1, sy1);
+        }
+        ui::overlay::overlay().update_cua_cursor(sx1, sy1, None, false);
+        self.mark_delivery();
+        Ok(())
+    }
+
+    /// Briefly positions the real Windows OS cursor at `(fx, fy)` for an authentic Win32
+    /// click/scroll/drag injection while remembering the user's real cursor position so it can be
+    /// restored immediately afterward without overlapping OpenDive's branded pointer.
+    fn borrow_os_cursor_at(
+        &mut self,
+        fx: i32,
+        fy: i32,
+        owned_by_hold: bool,
+    ) -> Result<bool, PointerFault> {
+        let already_borrowed = self.borrowed_os_cursor.is_some();
+        let saved_user_pos = if let Some(b) = self.borrowed_os_cursor {
+            b.user_pos
+        } else {
+            let mut pt = win32::POINT::default();
+            if unsafe { win32::GetCursorPos(&mut pt) } != 0 {
+                (pt.x, pt.y)
+            } else {
+                self.frame_to_screen(fx, fy)
+            }
+        };
+        match self.do_move_instant(fx, fy) {
+            Ok(()) => {
+                let (sx, sy) = self.frame_to_screen(fx, fy);
+                if let Some(ref mut b) = self.borrowed_os_cursor {
+                    b.last_injected_pos = (sx, sy);
+                    if owned_by_hold {
+                        b.owned_by_hold = true;
+                    }
+                } else {
+                    self.borrowed_os_cursor = Some(BorrowedOsCursor {
+                        user_pos: saved_user_pos,
+                        last_injected_pos: (sx, sy),
+                        owned_by_hold,
+                    });
+                }
+                #[cfg(not(test))]
+                std::thread::sleep(Duration::from_millis(8));
+                Ok(!already_borrowed)
+            }
+            Err(e) => {
+                if !already_borrowed {
+                    let (sx, sy) = self.frame_to_screen(fx, fy);
+                    let mut cur = win32::POINT::default();
+                    if unsafe { win32::GetCursorPos(&mut cur) } != 0
+                        && ((cur.x - sx) as f64).hypot((cur.y - sy) as f64) <= 45.0
+                    {
+                        unsafe {
+                            let _ = win32::SetCursorPos(saved_user_pos.0, saved_user_pos.1);
+                        }
+                    }
+                    self.last_injected_screen_pos = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Restores the user's physical Windows OS cursor back to where they left it right after a
+    /// Win32 click/scroll/drag completes, UNLESS the user physically moved the mouse (> 45 px)
+    /// during the injection. Always clears `last_injected_screen_pos` so the user moving their own
+    /// mouse freely afterwards never triggers a false `user_takeover` interrupt.
+    fn restore_os_cursor_if_unmoved(&mut self) {
+        let Some(b) = self.borrowed_os_cursor.take() else {
+            return;
+        };
+        if self.dry_run || self.target_hwnd.is_some() {
+            return;
+        }
+        self.last_injected_screen_pos = None;
+        let mut cur = win32::POINT::default();
+        if unsafe { win32::GetCursorPos(&mut cur) } != 0 {
+            let drifted = ((cur.x - b.last_injected_pos.0) as f64)
+                .hypot((cur.y - b.last_injected_pos.1) as f64);
+            if drifted <= 45.0 {
+                unsafe {
+                    let _ = win32::SetCursorPos(b.user_pos.0, b.user_pos.1);
+                }
+            }
+        }
     }
 
     /// Official `Skydive.exe` (`DesktopPointer.swift` `0x71eb00..0x720201`) 125 Hz (`8 ms`) dual-curve motion:
@@ -1621,6 +1910,9 @@ impl CommandExecutor {
         if self.interactive_mode {
             ui::overlay::overlay().update_cua_cursor(sx, sy, None, false);
         }
+        if let Some(ref mut b) = self.borrowed_os_cursor {
+            b.last_injected_pos = (sx, sy);
+        }
         self.mark_delivery();self.last_injected_screen_pos=Some((sx,sy,std::time::Instant::now()));Ok(())
     }
 
@@ -1644,7 +1936,12 @@ impl CommandExecutor {
 
     fn do_overlay_drag(&mut self, pts: &[(i32, i32)], speed: Option<f64>) -> MoveResult {
         let first = pts[0];
-        self.do_move_with_speed(first.0, first.1, None)?;
+        let use_virtual = self.uses_independent_cua_cursor();
+        if use_virtual {
+            self.do_move_virtual_cua(first.0, first.1, None)?;
+        } else {
+            self.do_move_with_speed(first.0, first.1, None)?;
+        }
         let (sx0, sy0) = self.frame_to_screen(first.0, first.1);
         if !ui::overlay::overlay().begin_ai_drag(sx0, sy0) {
             return Err(PointerFault::Failed("target_changed_or_unavailable"));
@@ -1661,7 +1958,12 @@ impl CommandExecutor {
                 result = Err(PointerFault::Partial("drag_cancelled_after_down"));
                 break;
             }
-            match self.do_move_with_speed(x, y, speed) {
+            let step_res = if use_virtual {
+                self.do_move_virtual_cua(x, y, speed)
+            } else {
+                self.do_move_with_speed(x, y, speed)
+            };
+            match step_res {
                 Ok(()) => {}
                 Err(PointerFault::Takeover) => {
                     result = Err(PointerFault::Takeover);
@@ -1689,13 +1991,29 @@ impl CommandExecutor {
     fn do_drag(&mut self,pts:&[(i32,i32)],button:&str,speed:Option<f64>)->MoveResult{
         let first=pts[0];let pin=self.commit_pin(first)?;
         self.verify_point_visual(&pin)?;
-        self.do_move_with_speed(first.0,first.1,None)?;
+        let borrowed = if self.uses_independent_cua_cursor() {
+            self.do_move_virtual_cua(first.0, first.1, None)?;
+            self.borrow_os_cursor_at(first.0, first.1, false)?
+        } else {
+            self.do_move_with_speed(first.0,first.1,None)?;
+            false
+        };
         if !self.dry_run&&self.target_hwnd.is_none()&&self.frame_authority.is_none(){
             let(sx,sy)=self.frame_to_screen(first.0,first.1);
-            if self.is_interrupted(){return Err(PointerFault::Cancelled)}
+            if self.is_interrupted(){
+                if borrowed {
+                    self.restore_os_cursor_if_unmoved();
+                }
+                return Err(PointerFault::Cancelled);
+            }
             ensure_point_window_focused(sx,sy);
         }
-        self.begin_mouse(button,&pin)?;
+        if let Err(e) = self.begin_mouse(button, &pin) {
+            if borrowed {
+                self.restore_os_cursor_if_unmoved();
+            }
+            return Err(e);
+        }
         self.cancellable_sleep(16);
         let mut result=Ok(());
         let speed=Some(speed.unwrap_or(DEFAULT_GAME_DRAG_SPEED_PT_PER_S));
@@ -1705,7 +2023,13 @@ impl CommandExecutor {
         }
         self.cancellable_sleep(16);
         if self.is_interrupted(){result=Err(PointerFault::Partial("drag_cancelled_after_down"))}
-        if !self.release_mouse(button){return Err(PointerFault::Partial("button_release_failed"))}
+        let released = self.release_mouse(button);
+        if borrowed {
+            self.restore_os_cursor_if_unmoved();
+        }
+        if !released {
+            return Err(PointerFault::Partial("button_release_failed"));
+        }
         result
     }
 
@@ -1786,7 +2110,15 @@ impl CommandExecutor {
             let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
             ui::overlay::overlay().update_cua_cursor(sx, sy, Some(false), false);
         }
-        self.held_buttons.remove(button);self.held_button_pins.remove(button);true
+        self.held_buttons.remove(button);self.held_button_pins.remove(button);
+        if self.held_buttons.is_empty()
+            && self
+                .borrowed_os_cursor
+                .is_some_and(|b| b.owned_by_hold)
+        {
+            self.restore_os_cursor_if_unmoved();
+        }
+        true
     }
     fn begin_key(&mut self,vk:u16)->bool{
         if self.held_keys.contains(&vk){return true}
@@ -3198,6 +3530,20 @@ mod tests {
         let r=ex.execute(&json!({"type":"inspect"}));
         assert_eq!(r.status,"failed");assert_eq!(r.code,Some("inspect_timeout"));
         let o=r.output.unwrap();assert_eq!(o["timed_out"],true);assert_eq!(o["fence_valid"],false);assert_eq!(o["decode_verified"],false);
+    }
+    #[test]
+    fn independent_cua_cursor_mode_guards_and_virtual_coord_tracking() {
+        let mut ex = new_dry_executor();
+        assert!(!ex.uses_independent_cua_cursor(), "dry_run must not enable independent OS borrow");
+        ex.interactive_mode = true;
+        assert!(!ex.uses_independent_cua_cursor(), "dry_run still disables independent mode");
+        ex.dry_run = false;
+        assert!(ex.uses_independent_cua_cursor(), "interactive desktop mode enables independent branded pointer");
+        ex.target_hwnd = Some(1usize as win32::HWND);
+        assert!(!ex.uses_independent_cua_cursor(), "targeted window mode must not enable desktop cursor mode");
+        ex.target_hwnd = None;
+        ex.interactive_mode = false;
+        assert!(!ex.uses_independent_cua_cursor(), "headless mode keeps legacy OS cursor behavior");
     }
 
 }

@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 const OFFICIAL_SKYDIVE_USER_VERSION: i64 = 4;
 
-const CHUNK_BYTES: usize = 32 * 1024;
+const CHUNK_BYTES: usize = 16 * 1024;
 const PAGE_ITEMS: usize = 200;
 const MAX_LEGACY_JSON_BYTES: usize = 32 << 20;
 const MAX_SNAPSHOT_BYTES: usize = 7 << 20;
@@ -1759,8 +1759,19 @@ impl TaskMemorySession {
         let mut out = Vec::new();
         match req["stream"].as_str() {
             Some("gzip-binary-v1") => {
-                let gz = gzip_encode_stored(&json_bytes);
+                let gz = gzip_encode_compressed(&json_bytes);
                 let count = gz.len().div_ceil(CHUNK_BYTES).max(1) as u32;
+                logx::info(
+                    "MEM",
+                    &format!(
+                        "history page rev={} page={} raw={}B gzip={}B chunks={}",
+                        rev,
+                        page,
+                        json_bytes.len(),
+                        gz.len(),
+                        count
+                    ),
+                );
                 for (i, chunk) in gz.chunks(CHUNK_BYTES).enumerate() {
                     let mut frame = Vec::with_capacity(24 + chunk.len());
                     frame.extend_from_slice(&rev.to_be_bytes());
@@ -3172,6 +3183,243 @@ pub(crate) fn gzip_encode_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
+const DEFLATE_LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const DEFLATE_LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DEFLATE_DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DEFLATE_DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct DeflateBitWriter {
+    buf: Vec<u8>,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+impl DeflateBitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, val: u32, count: u32) {
+        self.bit_buf |= (val as u64) << self.bit_cnt;
+        self.bit_cnt += count;
+        while self.bit_cnt >= 8 {
+            self.buf.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+        }
+    }
+
+    #[inline]
+    fn write_bits_msb(&mut self, code: u32, count: u32) {
+        let rev = (code.reverse_bits()) >> (32 - count);
+        self.write_bits(rev, count);
+    }
+
+    #[inline]
+    fn write_fixed_lit_len(&mut self, sym: u16) {
+        if sym <= 143 {
+            self.write_bits_msb(0x30 + sym as u32, 8);
+        } else if sym <= 255 {
+            self.write_bits_msb(0x190 + (sym - 144) as u32, 9);
+        } else if sym <= 279 {
+            self.write_bits_msb((sym - 256) as u32, 7);
+        } else {
+            self.write_bits_msb(0xC0 + (sym - 280) as u32, 8);
+        }
+    }
+
+    fn write_match(&mut self, length: usize, distance: usize) {
+        // Length symbol 257..=285
+        let len_u16 = length as u16;
+        let len_idx = if len_u16 == 258 {
+            28usize
+        } else {
+            let mut idx = 0usize;
+            while idx + 1 < 28 && DEFLATE_LEN_BASE[idx + 1] <= len_u16 {
+                idx += 1;
+            }
+            idx
+        };
+        self.write_fixed_lit_len(257 + len_idx as u16);
+        let lextra = DEFLATE_LEN_EXTRA[len_idx] as u32;
+        if lextra > 0 {
+            self.write_bits((len_u16 - DEFLATE_LEN_BASE[len_idx]) as u32, lextra);
+        }
+
+        // Fixed Huffman distance code (5-bit MSB-first) + LSB-first extra bits
+        let dist_u16 = distance as u16;
+        let mut dist_idx = 0usize;
+        while dist_idx + 1 < 30 && DEFLATE_DIST_BASE[dist_idx + 1] <= dist_u16 {
+            dist_idx += 1;
+        }
+        self.write_bits_msb(dist_idx as u32, 5);
+        let dextra = DEFLATE_DIST_EXTRA[dist_idx] as u32;
+        if dextra > 0 {
+            self.write_bits((dist_u16 - DEFLATE_DIST_BASE[dist_idx]) as u32, dextra);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_cnt > 0 {
+            self.buf.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf = 0;
+            self.bit_cnt = 0;
+        }
+        self.buf
+    }
+}
+
+/// Encodes `data` into a standard RFC 1952 GZIP stream using pure-Rust RFC 1951 LZ77 +
+/// Fixed Huffman (`BTYPE=01`) DEFLATE compression, automatically falling back to stored
+/// blocks when the payload is incompressible so wire size never expands.
+/// Dramatically reduces `memory.history.page` SCTP bursts (typically 2.5x–4x smaller on JSON)
+/// to avoid WebRTC DataChannel congestion right after reconnect.
+pub(crate) fn gzip_encode_compressed(data: &[u8]) -> Vec<u8> {
+    if data.len() < 32 {
+        return gzip_encode_stored(data);
+    }
+
+    const WIN_SIZE: usize = 32_768;
+    const WIN_MASK: usize = WIN_SIZE - 1;
+    const HASH_SIZE: usize = 32_768;
+    const HASH_MASK: usize = HASH_SIZE - 1;
+    const MAX_MATCH: usize = 258;
+    const MAX_CHAIN: usize = 24;
+
+    #[inline]
+    fn hash3(b: &[u8], i: usize) -> usize {
+        (((b[i] as usize) << 10) ^ ((b[i + 1] as usize) << 5) ^ (b[i + 2] as usize)) & HASH_MASK
+    }
+
+    fn find_best_match(
+        data: &[u8],
+        pos: usize,
+        head: &[i32],
+        prev: &[i32],
+    ) -> (usize, usize) {
+        if pos + 3 > data.len() {
+            return (0, 0);
+        }
+        let max_len = (data.len() - pos).min(MAX_MATCH);
+        let min_pos = pos.saturating_sub(WIN_SIZE) as i32;
+        let h = hash3(data, pos);
+        let mut cand = head[h];
+        let mut best_len = 2usize;
+        let mut best_dist = 0usize;
+        let mut steps = 0usize;
+        let b0 = data[pos];
+        let b1 = data[pos + 1];
+        let b2 = data[pos + 2];
+
+        while cand >= min_pos && cand >= 0 && steps < MAX_CHAIN {
+            let c = cand as usize;
+            if c < pos && data[c] == b0 && data[c + 1] == b1 && data[c + 2] == b2 {
+                let mut l = 3usize;
+                while l < max_len && data[c + l] == data[pos + l] {
+                    l += 1;
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_dist = pos - c;
+                    if best_len >= 128 {
+                        break;
+                    }
+                }
+            }
+            let next_c = prev[c & WIN_MASK];
+            if next_c >= cand {
+                break;
+            }
+            cand = next_c;
+            steps += 1;
+        }
+        if best_len >= 3 {
+            (best_len, best_dist)
+        } else {
+            (0, 0)
+        }
+    }
+
+    let mut head = vec![-1i32; HASH_SIZE];
+    let mut prev = vec![-1i32; WIN_SIZE];
+    let mut bw = DeflateBitWriter::new(data.len() / 2 + 32);
+
+    // Single final RFC 1951 Fixed Huffman block: BFINAL=1 (1 bit), BTYPE=01 (2 bits LSB-first)
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 2);
+
+    let insert_pos = |pos: usize, head: &mut [i32], prev: &mut [i32]| {
+        if pos + 3 <= data.len() {
+            let h = hash3(data, pos);
+            prev[pos & WIN_MASK] = head[h];
+            head[h] = pos as i32;
+        }
+    };
+
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (mlen, mdist) = find_best_match(data, pos, &head, &prev);
+        insert_pos(pos, &mut head, &mut prev);
+
+        // One-step lazy lookahead for noticeably better JSON compression
+        if mlen >= 3 && mlen < 32 && pos + 4 <= data.len() {
+            let (nlen, _) = find_best_match(data, pos + 1, &head, &prev);
+            if nlen > mlen + 1 {
+                bw.write_fixed_lit_len(data[pos] as u16);
+                pos += 1;
+                continue;
+            }
+        }
+
+        if mlen >= 3 {
+            bw.write_match(mlen, mdist);
+            let end = pos + mlen;
+            pos += 1;
+            while pos < end {
+                insert_pos(pos, &mut head, &mut prev);
+                pos += 1;
+            }
+        } else {
+            bw.write_fixed_lit_len(data[pos] as u16);
+            pos += 1;
+        }
+    }
+
+    // End-of-block symbol (256)
+    bw.write_fixed_lit_len(256);
+    let body = bw.finish();
+
+    let stored_size = 10 + data.len() + data.len().div_ceil(65_535) * 5 + 8;
+    if 10 + body.len() + 8 >= stored_size {
+        return gzip_encode_stored(data);
+    }
+
+    let mut out = Vec::with_capacity(10 + body.len() + 8);
+    // RFC 1952 10-byte GZIP header
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+    out.extend_from_slice(&body);
+    // RFC 1952 8-byte trailer: IEEE CRC-32 + ISIZE (mod 2^32)
+    out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3180,44 +3428,119 @@ mod tests {
         std::env::temp_dir().join(format!("opendive_task_mem_{}", Uuid::new_v4().simple()))
     }
 
-    /// Minimal RFC 1952 + RFC 1951 stored-block decoder for verifying our encoder in tests.
-    fn gzip_decode_stored(gz: &[u8]) -> Result<Vec<u8>, String> {
+    /// Minimal RFC 1952 + RFC 1951 (BTYPE=00 stored & BTYPE=01 fixed Huffman) decoder for tests.
+    fn gzip_decode_any(gz: &[u8]) -> Result<Vec<u8>, String> {
         if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 0x08 {
             return Err("Bad gzip header".to_string());
         }
-        let mut pos = 10usize;
+        let body = &gz[10..gz.len() - 8];
+        let mut bit_pos = 0usize;
+        let read_bits = |bp: &mut usize, count: usize| -> Result<u32, String> {
+            let mut v = 0u32;
+            for i in 0..count {
+                let byte_i = *bp / 8;
+                if byte_i >= body.len() {
+                    return Err("Unexpected EOF in deflate stream".to_string());
+                }
+                let bit = ((body[byte_i] >> (*bp % 8)) & 1) as u32;
+                v |= bit << i;
+                *bp += 1;
+            }
+            Ok(v)
+        };
+        let read_fixed_sym = |bp: &mut usize| -> Result<u16, String> {
+            let mut code = 0u32;
+            for len in 1..=9usize {
+                code = (code << 1) | read_bits(bp, 1)?;
+                if len == 7 && code <= 0x17 {
+                    return Ok(256 + code as u16);
+                }
+                if len == 8 {
+                    if (0x30..=0xBF).contains(&code) {
+                        return Ok((code - 0x30) as u16);
+                    }
+                    if (0xC0..=0xC7).contains(&code) {
+                        return Ok(280 + (code - 0xC0) as u16);
+                    }
+                }
+                if len == 9 && (0x190..=0x1FF).contains(&code) {
+                    return Ok(144 + (code - 0x190) as u16);
+                }
+            }
+            Err("Invalid fixed Huffman symbol".to_string())
+        };
+        let read_fixed_dist = |bp: &mut usize| -> Result<usize, String> {
+            let mut code = 0u32;
+            for _ in 0..5 {
+                code = (code << 1) | read_bits(bp, 1)?;
+            }
+            if code >= 30 {
+                return Err(format!("Invalid distance code {}", code));
+            }
+            Ok(code as usize)
+        };
+
         let mut out = Vec::new();
         loop {
-            if pos + 5 > gz.len() - 8 {
-                return Err("Truncated deflate block".to_string());
+            let bfinal = read_bits(&mut bit_pos, 1)?;
+            let btype = read_bits(&mut bit_pos, 2)?;
+            match btype {
+                0 => {
+                    if bit_pos % 8 != 0 {
+                        bit_pos += 8 - (bit_pos % 8);
+                    }
+                    let pos = bit_pos / 8;
+                    if pos + 4 > body.len() {
+                        return Err("Truncated stored block".to_string());
+                    }
+                    let len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                    let nlen = u16::from_le_bytes([body[pos + 2], body[pos + 3]]);
+                    if (len as u16) != !nlen {
+                        return Err("Invalid stored block LEN/NLEN".to_string());
+                    }
+                    if pos + 4 + len > body.len() {
+                        return Err("Truncated stored body".to_string());
+                    }
+                    out.extend_from_slice(&body[pos + 4..pos + 4 + len]);
+                    bit_pos = (pos + 4 + len) * 8;
+                }
+                1 => loop {
+                    let sym = read_fixed_sym(&mut bit_pos)?;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let lidx = (sym - 257) as usize;
+                        let length = DEFLATE_LEN_BASE[lidx] as usize
+                            + read_bits(&mut bit_pos, DEFLATE_LEN_EXTRA[lidx] as usize)? as usize;
+                        let didx = read_fixed_dist(&mut bit_pos)?;
+                        let dist = DEFLATE_DIST_BASE[didx] as usize
+                            + read_bits(&mut bit_pos, DEFLATE_DIST_EXTRA[didx] as usize)? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("Distance out of range".to_string());
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    } else {
+                        return Err(format!("Invalid lit/len symbol {}", sym));
+                    }
+                },
+                other => return Err(format!("Unsupported DEFLATE btype={}", other)),
             }
-            let hdr = gz[pos];
-            pos += 1;
-            let bfinal = (hdr & 1) != 0;
-            let btype = (hdr >> 1) & 0x3;
-            if btype != 0 {
-                return Err("Non-stored block".to_string());
-            }
-            let len = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
-            let nlen = u16::from_le_bytes([gz[pos + 2], gz[pos + 3]]);
-            pos += 4;
-            if (len as u16) != !nlen {
-                return Err("Invalid stored block LEN/NLEN".to_string());
-            }
-            if pos + len > gz.len() - 8 {
-                return Err("Truncated block body".to_string());
-            }
-            out.extend_from_slice(&gz[pos..pos + len]);
-            pos += len;
-            if bfinal {
+            if bfinal != 0 {
                 break;
             }
         }
-        if pos + 8 != gz.len() {
+        let consumed_bytes = bit_pos.div_ceil(8);
+        if consumed_bytes != body.len() {
             return Err("Trailing bytes before gzip trailer".to_string());
         }
-        let crc = u32::from_le_bytes(gz[pos..pos + 4].try_into().unwrap());
-        let isize_val = u32::from_le_bytes(gz[pos + 4..pos + 8].try_into().unwrap());
+        let trailer = &gz[gz.len() - 8..];
+        let crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
+        let isize_val = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
         if crc != crc32_ieee(&out) {
             return Err("CRC32 mismatch".to_string());
         }
@@ -3241,7 +3564,7 @@ mod tests {
             assert_eq!(&frame[20..24], &total.to_be_bytes());
             gz.extend_from_slice(&frame[24..]);
         }
-        let raw = gzip_decode_stored(&gz).expect("valid gzip stream");
+        let raw = gzip_decode_any(&gz).expect("valid gzip stream");
         serde_json::from_slice(&raw).expect("valid JSON array")
     }
 
@@ -3282,15 +3605,55 @@ mod tests {
             let enc = base64_encode(sample);
             assert_eq!(base64_decode(&enc).unwrap(), sample);
             let gz = gzip_encode_stored(sample);
-            assert_eq!(gzip_decode_stored(&gz).unwrap(), sample);
+            assert_eq!(gzip_decode_any(&gz).unwrap(), sample);
+            let gzc = gzip_encode_compressed(sample);
+            assert_eq!(gzip_decode_any(&gzc).unwrap(), sample);
         }
         // Standard RFC 1952 test vector: CRC32("123456789") == 0xCBF43926
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
 
-        // Multi-block (>65535 bytes) stored DEFLATE stream
+        // Multi-block (>65535 bytes) stored & compressed DEFLATE streams
         let big: Vec<u8> = (0..140_000u32).map(|i| (i % 251) as u8).collect();
         let gz = gzip_encode_stored(&big);
-        assert_eq!(gzip_decode_stored(&gz).unwrap(), big);
+        assert_eq!(gzip_decode_any(&gz).unwrap(), big);
+        let gzc = gzip_encode_compressed(&big);
+        assert_eq!(gzip_decode_any(&gzc).unwrap(), big);
+        assert!(gzc.len() < gz.len() / 5, "periodic payload should compress well");
+
+        // Realistic Skydive JSON history page (200 items) should shrink >2.5x
+        let mut json_page = String::from("[");
+        for i in 0..200 {
+            if i > 0 {
+                json_page.push(',');
+            }
+            json_page.push_str(&format!(
+                r#"{{"id":"hist_item_{:06}","created":1798629{}.25,"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Task {} completed with verified state snapshot"}}],"ciphertext":"v1_opaque_sealed_block_{:04}"}}"#,
+                i, i, i, i
+            ));
+        }
+        json_page.push(']');
+        let raw_bytes = json_page.as_bytes();
+        let compressed = gzip_encode_compressed(raw_bytes);
+        assert_eq!(gzip_decode_any(&compressed).unwrap(), raw_bytes);
+        assert!(
+            compressed.len() * 5 < raw_bytes.len() * 2,
+            "JSON history page should compress at least 2.5x (raw={}, gz={})",
+            raw_bytes.len(),
+            compressed.len()
+        );
+
+        // Incompressible pseudo-random payload must fall back cleanly without expanding past stored
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noisy = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            noisy.push((seed & 0xFF) as u8);
+        }
+        let noisy_gz = gzip_encode_compressed(&noisy);
+        assert_eq!(gzip_decode_any(&noisy_gz).unwrap(), noisy);
+        assert!(noisy_gz.len() <= gzip_encode_stored(&noisy).len());
     }
 
     #[test]

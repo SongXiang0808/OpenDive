@@ -1496,6 +1496,27 @@ pub async fn run_session(
         status: format!("Live · {}", active_acct_label),
     });
 
+    // Keep OpenDive's dedicated branded CUA pointer always visible throughout a live interactive
+    // desktop session (matching official Skydive) and guarantee cleanup on any exit path.
+    struct CuaCursorLiveGuard(bool);
+    impl Drop for CuaCursorLiveGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::ui::overlay::overlay().set_cua_cursor_live(false, 0, 0);
+            }
+        }
+    }
+    let _cua_cursor_live_guard = if cfg.interactive && target_hwnd.is_none() {
+        crate::ui::overlay::overlay().set_cua_cursor_live(
+            true,
+            src_ox + src_w / 2,
+            src_oy + src_h / 2,
+        );
+        CuaCursorLiveGuard(true)
+    } else {
+        CuaCursorLiveGuard(false)
+    };
+
     // Shared cursor tracking (used in PrintWindow test mode) + inspect keyframe flag
     let cursor_ax = Arc::new(AtomicI32::new(cfg.width / 2));
     let cursor_ay = Arc::new(AtomicI32::new(cfg.height / 2));
@@ -2244,11 +2265,12 @@ pub async fn run_session(
                     let delta_speech = cur_speech_frames.saturating_sub(last_speech_frames);
                     last_speech_frames = cur_speech_frames;
                     let lvl = f32::from_bits(mic_level.load(Ordering::Relaxed));
-                    if delta_speech >= 6 || lvl >= 0.08 {
+                    if delta_speech >= 10 || lvl >= 0.12 {
                         speech_streak = speech_streak.saturating_add(1);
-                        if speech_streak >= 2 {
-                            // User is still actively speaking: do NOT start the server-silence timer
-                            // until speech actually finishes (prevents false stall alerts during long dictation).
+                        if speech_streak >= 3 {
+                            // User is actively speaking sustained speech (~1.35s+): do NOT start
+                            // the server-silence timer until speech finishes, and ignore brief
+                            // desk taps / background coughs so idle sessions never falsely warn!
                             user_speaking = true;
                             last_speech_at = Some(Instant::now());
                             pending_user_turn_at = None;
@@ -2525,7 +2547,19 @@ pub async fn run_session(
                             cmd_queue.1.notify_all();
                         }
                         let _ = send_typed_input(&rtc, &recorder, trimmed, &emit);
-                        pending_user_turn_at.get_or_insert_with(Instant::now);
+                        // Always start a fresh turn clock on explicit typed input so an old
+                        // background mic-noise timestamp can NEVER pop a stall banner 1s after Enter!
+                        let now = Instant::now();
+                        pending_user_turn_at = Some(now);
+                        last_server_dc_at = now;
+                        user_speaking = false;
+                        last_speech_at = None;
+                        speech_streak = 0;
+                        if stall_warned {
+                            stall_warned = false;
+                            last_stall_update_at = None;
+                            emit(UiEvent::StallWarning(None));
+                        }
                     }
                 }
             }

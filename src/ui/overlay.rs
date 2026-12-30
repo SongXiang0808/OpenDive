@@ -427,6 +427,7 @@ struct OverlayScene {
     confirm_ring: Option<ConfirmTargetRing>,
     ripples: Vec<ClickRipple>,
     cursor_angle_deg: f32,
+    cua_cursor_live: bool,
     cua_cursor: Option<CuaCursorState>,
     revision: u64,
 }
@@ -441,7 +442,9 @@ impl OverlayScene {
     fn has_active_cua_cursor(&self) -> bool {
         self.show_cua_effects
             && self.cua_cursor.as_ref().is_some_and(|c| {
-                c.pressing || c.last_updated.elapsed() < Duration::from_millis(2350)
+                self.cua_cursor_live
+                    || c.pressing
+                    || c.last_updated.elapsed() < Duration::from_millis(2350)
             })
     }
 
@@ -974,10 +977,46 @@ impl OverlayController {
         }
     }
 
-    /// Immediately hides the branded AI CUA pointer (e.g., on human takeover or session stop).
+    /// Marks whether a live interactive AI session owns an always-visible independent CUA pointer.
+    /// While `live == true`, the branded vector cursor stays visible on screen without fading out,
+    /// matching official Skydive's dedicated always-on AI pointer; `live == false` hides it cleanly.
+    pub fn set_cua_cursor_live(self: &Arc<Self>, live: bool, init_x: i32, init_y: i32) {
+        let should_start = self.set_cua_cursor_live_state(live, init_x, init_y);
+        if should_start {
+            self.ensure_started();
+        }
+    }
+
+    fn set_cua_cursor_live_state(&self, live: bool, init_x: i32, init_y: i32) -> bool {
+        let mut should_start = false;
+        if let Ok(mut s) = self.scene.lock() {
+            s.cua_cursor_live = live;
+            if live {
+                if s.cua_cursor.is_none() {
+                    s.cua_cursor = Some(CuaCursorState {
+                        screen_x: init_x as f32,
+                        screen_y: init_y as f32,
+                        tilt_deg: 0.0,
+                        last_updated: Instant::now(),
+                        last_click_at: None,
+                        pressing: false,
+                    });
+                }
+                should_start = s.enabled && s.show_cua_effects;
+            } else {
+                s.cua_cursor = None;
+            }
+            s.revision = s.revision.wrapping_add(1);
+        }
+        should_start
+    }
+
+    /// Immediately hides the branded AI CUA pointer (e.g., on session stop).
     pub fn clear_cua_cursor(&self) {
         if let Ok(mut s) = self.scene.lock() {
-            if s.cua_cursor.take().is_some() {
+            let had = s.cua_cursor.take().is_some() || s.cua_cursor_live;
+            s.cua_cursor_live = false;
+            if had {
                 s.revision = s.revision.wrapping_add(1);
             }
         }
@@ -2209,12 +2248,13 @@ fn should_render_pen_as_arrow(
 fn compute_cua_cursor_draw_params(
     c: &CuaCursorState,
     explicit_angle_deg: f32,
+    persistent: bool,
 ) -> Option<(f32, f32, f32, f32, f32, bool)> {
     let age = c.last_updated.elapsed().as_secs_f32();
-    if !c.pressing && age >= 2.35 {
+    if !persistent && !c.pressing && age >= 2.35 {
         return None;
     }
-    let alpha = if c.pressing || age <= 1.80 {
+    let alpha = if persistent || c.pressing || age <= 1.80 {
         1.0
     } else {
         let t = ((age - 1.80) / 0.55).clamp(0.0, 1.0);
@@ -2818,9 +2858,24 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 s.ensure_parallel_vecs(now);
                 s.ripples
                     .retain(|r| r.started.elapsed() < Duration::from_millis(320));
-                if let Some(ref cur) = s.cua_cursor {
-                    if !cur.pressing && cur.last_updated.elapsed() >= Duration::from_millis(2350) {
-                        s.cua_cursor = None;
+                if !s.cua_cursor_live {
+                    if let Some(ref cur) = s.cua_cursor {
+                        if !cur.pressing
+                            && cur.last_updated.elapsed() >= Duration::from_millis(2350)
+                        {
+                            s.cua_cursor = None;
+                            s.revision = s.revision.wrapping_add(1);
+                        }
+                    }
+                } else if let Some(ref mut cur) = s.cua_cursor {
+                    // Gently settle dynamic motion tilt back to upright once idle
+                    if cur.tilt_deg.abs() > 0.15
+                        && cur.last_updated.elapsed() >= Duration::from_millis(120)
+                    {
+                        cur.tilt_deg *= 0.80;
+                        if cur.tilt_deg.abs() <= 0.15 {
+                            cur.tilt_deg = 0.0;
+                        }
                         s.revision = s.revision.wrapping_add(1);
                     }
                 }
@@ -2833,7 +2888,11 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                 }
                 let cursor_animating = s.show_cua_effects
                     && s.cua_cursor.as_ref().is_some_and(|c| {
-                        c.last_updated.elapsed() >= Duration::from_millis(1750)
+                        (!s.cua_cursor_live
+                            && c.last_updated.elapsed() >= Duration::from_millis(1750))
+                            || (s.cua_cursor_live
+                                && c.tilt_deg.abs() > 0.15
+                                && c.last_updated.elapsed() >= Duration::from_millis(120))
                             || c.last_click_at
                                 .is_some_and(|t| t.elapsed() < Duration::from_millis(240))
                     });
@@ -2866,9 +2925,13 @@ fn run_overlay_loop(ctrl: Arc<OverlayController>) {
                         })
                         .collect();
                     let cua_draw = if s.has_active_cua_cursor() {
-                        s.cua_cursor
-                            .as_ref()
-                            .and_then(|c| compute_cua_cursor_draw_params(c, s.cursor_angle_deg))
+                        s.cua_cursor.as_ref().and_then(|c| {
+                            compute_cua_cursor_draw_params(
+                                c,
+                                s.cursor_angle_deg,
+                                s.cua_cursor_live,
+                            )
+                        })
                     } else {
                         None
                     };
@@ -4690,8 +4753,39 @@ mod tests {
 
         // 4. Typing trailing dot is active during reveal, fades gently after, then disappears
         assert!(label_typing_dot_state("你好世界", 0.05).is_some());
-        let dur = label_typing_dot_state("你好世界", label_reveal_duration_s("你好世界") + 0.10);
-        assert!(dur.is_some() && dur.unwrap().0 < 0.92);
+        let dur = label_reveal_duration_s("你好世界") + 0.10;
+        let dot = label_typing_dot_state("你好世界", dur);
+        assert!(dot.is_some() && dot.unwrap().0 < 0.92);
         assert!(label_typing_dot_state("你好世界", label_reveal_duration_s("你好世界") + 0.40).is_none());
+    }
+
+    #[test]
+    fn persistent_live_cua_cursor_stays_visible_without_fading_and_clears_on_stop() {
+        let ctrl = OverlayController::new();
+        assert!(!ctrl.scene.lock().unwrap().has_active_cua_cursor());
+
+        assert!(ctrl.set_cua_cursor_live_state(true, 640, 360));
+        {
+            let mut s = ctrl.scene.lock().unwrap();
+            assert!(s.has_active_cua_cursor());
+            assert!(!s.is_empty());
+            // Simulate 10 seconds of idle time: persistent cursor stays at alpha=1.0!
+            s.cua_cursor.as_mut().unwrap().last_updated = Instant::now() - Duration::from_secs(10);
+            assert!(s.has_active_cua_cursor());
+            let cur = s.cua_cursor.as_ref().unwrap();
+            let params = compute_cua_cursor_draw_params(cur, 0.0, true).expect("persistent draw");
+            assert_eq!(params.0, 640.0);
+            assert_eq!(params.1, 360.0);
+            assert!((params.3 - 1.0).abs() < 1e-5, "persistent cursor must stay alpha=1.0");
+            // Non-persistent mode would have expired after 10s
+            assert!(compute_cua_cursor_draw_params(cur, 0.0, false).is_none());
+        }
+
+        // Stopping live session immediately hides the pointer
+        assert!(!ctrl.set_cua_cursor_live_state(false, 0, 0));
+        let s = ctrl.scene.lock().unwrap();
+        assert!(!s.has_active_cua_cursor());
+        assert!(s.cua_cursor.is_none());
+        assert!(s.is_empty());
     }
 }
