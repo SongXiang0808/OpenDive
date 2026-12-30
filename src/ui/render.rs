@@ -1712,13 +1712,87 @@ pub enum ChimeKind {
     Alert,
 }
 
-/// Plays official Skydive start/end audio chimes (`startUpdated.wav` / `endUpdated.wav`)
-/// when installed locally alongside `SkydiveRTC.dll`, falling back to a gentle synthesized chime.
+/// Normalizes a RIFF WAVE file (including Apple/Skydive `WAVE_FORMAT_EXTENSIBLE` + `FLLR` padding
+/// chunks used by official `startUpdated.wav` / `endUpdated.wav`) into a clean standard 44-byte
+/// `WAVE_FORMAT_PCM` (`tag = 1`) buffer that Windows `PlaySoundW(SND_MEMORY)` always accepts.
+pub(crate) fn normalize_wav_to_pcm16_memory(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return None;
+    }
+    const PCM_SUBFORMAT: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+        0x9B, 0x71,
+    ];
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut fmt_ok = false;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut pos = 12usize;
+    while pos + 8 <= raw.len() {
+        let id = &raw[pos..pos + 4];
+        let size = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]])
+            as usize;
+        pos += 8;
+        if pos + size > raw.len() {
+            break;
+        }
+        let body = &raw[pos..pos + size];
+        if id == b"fmt " && body.len() >= 16 {
+            let tag = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+            let is_pcm = tag == 1
+                || (tag == 0xFFFE && body.len() >= 40 && body[24..40] == PCM_SUBFORMAT);
+            if is_pcm
+                && (1..=2).contains(&channels)
+                && (8000..=192_000).contains(&sample_rate)
+                && (bits_per_sample == 16 || bits_per_sample == 8)
+            {
+                fmt_ok = true;
+            }
+        } else if id == b"data" && !body.is_empty() {
+            data_slice = Some(body);
+        }
+        pos += size + (size & 1);
+    }
+
+    let data = data_slice?;
+    if !fmt_ok {
+        return None;
+    }
+    let block_align = channels.checked_mul(bits_per_sample / 8)?;
+    let byte_rate = sample_rate.checked_mul(block_align as u32)?;
+    let data_bytes = u32::try_from(data.len()).ok()?;
+    let riff_size = data_bytes.checked_add(36)?;
+
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // standard WAVE_FORMAT_PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.extend_from_slice(data);
+    Some(out)
+}
+
+/// Plays official Skydive connected/end audio chimes (`startUpdated.wav` / `endUpdated.wav`)
+/// when installed locally alongside `SkydiveRTC.dll` (normalizing `WAVE_FORMAT_EXTENSIBLE` to
+/// standard PCM16 so WinMM `PlaySoundW` always plays it cleanly), falling back to a gentle chime.
 pub fn play_chime(kind: ChimeKind, enabled: bool) {
     if !enabled {
         return;
     }
-    let native_file = match kind {
+    let native_wav = match kind {
         ChimeKind::Start => Some("startUpdated.wav"),
         ChimeKind::Stop => Some("endUpdated.wav"),
         ChimeKind::Alert => None,
@@ -1728,30 +1802,30 @@ pub fn play_chime(kind: ChimeKind, enabled: bool) {
             .ok()
             .map(|dir| dir.join(name))
             .filter(|p| p.is_file())
-    });
+    })
+    .and_then(|path| std::fs::read(&path).ok())
+    .and_then(|raw| normalize_wav_to_pcm16_memory(&raw));
 
-    if let Some(path) = native_file {
-        std::thread::spawn(move || unsafe {
-            let wpath = win32::wide(&path.to_string_lossy());
-            // SND_FILENAME (0x0002_0000) | SND_ASYNC | SND_NODEFAULT
-            let _ = win32::PlaySoundW(
-                wpath.as_ptr(),
-                ptr::null_mut(),
-                0x0002_0000 | win32::SND_ASYNC | win32::SND_NODEFAULT,
-            );
-        });
-        return;
-    }
-
-    let wav = build_chime_wav(kind);
     std::thread::spawn(move || unsafe {
-        // Keep buffer alive for playback (~260ms)
-        let _ = win32::PlaySoundW(
-            wav.as_ptr() as *const u16,
-            ptr::null_mut(),
-            win32::SND_MEMORY | win32::SND_ASYNC | win32::SND_NODEFAULT,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(320));
+        // Use synchronous SND_MEMORY playback inside this dedicated background thread so the
+        // WAV buffer stays alive for the exact full duration and we can verify success.
+        let played = if let Some(wav) = native_wav {
+            win32::PlaySoundW(
+                wav.as_ptr() as *const u16,
+                ptr::null_mut(),
+                win32::SND_MEMORY | win32::SND_NODEFAULT,
+            ) != 0
+        } else {
+            false
+        };
+        if !played {
+            let fallback = build_chime_wav(kind);
+            let _ = win32::PlaySoundW(
+                fallback.as_ptr() as *const u16,
+                ptr::null_mut(),
+                win32::SND_MEMORY | win32::SND_NODEFAULT,
+            );
+        }
     });
 }
 
@@ -1829,5 +1903,49 @@ mod tests {
         delete_ui_font(f_semi);
         delete_ui_font(f_mono);
         assert!(paired_cjk_for(f_semi).is_none());
+    }
+
+    #[test]
+    fn normalizes_official_extensible_wav_to_pcm16() {
+        // Build a synthetic Apple/Skydive WAVE_FORMAT_EXTENSIBLE (0xFFFE) + FLLR chunk WAV
+        let pcm_samples = [0x10u8, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        raw.extend_from_slice(b"WAVE");
+        // fmt chunk (40 bytes, tag=0xFFFE, 2ch, 48kHz, 16-bit, PCM subformat GUID)
+        raw.extend_from_slice(b"fmt ");
+        raw.extend_from_slice(&40u32.to_le_bytes());
+        raw.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&48_000u32.to_le_bytes());
+        raw.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        raw.extend_from_slice(&4u16.to_le_bytes());
+        raw.extend_from_slice(&16u16.to_le_bytes());
+        raw.extend_from_slice(&22u16.to_le_bytes());
+        raw.extend_from_slice(&16u16.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ]);
+        // FLLR padding chunk (as emitted by CoreAudio in startUpdated.wav)
+        raw.extend_from_slice(b"FLLR");
+        raw.extend_from_slice(&16u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 16]);
+        // data chunk
+        raw.extend_from_slice(b"data");
+        raw.extend_from_slice(&(pcm_samples.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&pcm_samples);
+        let riff_sz = (raw.len() - 8) as u32;
+        raw[4..8].copy_from_slice(&riff_sz.to_le_bytes());
+
+        let norm = normalize_wav_to_pcm16_memory(&raw).expect("normalized pcm16 wav");
+        assert_eq!(&norm[0..4], b"RIFF");
+        assert_eq!(&norm[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes([norm[20], norm[21]]), 1); // standard WAVE_FORMAT_PCM
+        assert_eq!(u16::from_le_bytes([norm[22], norm[23]]), 2); // 2 channels
+        assert_eq!(u32::from_le_bytes([norm[24], norm[25], norm[26], norm[27]]), 48_000);
+        assert_eq!(&norm[44..], &pcm_samples);
     }
 }

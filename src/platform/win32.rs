@@ -31,6 +31,7 @@ pub type HICON = *mut c_void;
 pub type HCURSOR = *mut c_void;
 pub type HINSTANCE = *mut c_void;
 pub type HMENU = *mut c_void;
+pub type HMONITOR = *mut c_void;
 pub type HKEY = *mut c_void;
 pub type HWAVEIN = *mut c_void;
 pub type MMRESULT = u32;
@@ -186,6 +187,8 @@ pub const SM_CXSMICON: i32 = 49;
 pub const SM_CYSMICON: i32 = 50;
 pub const SM_CXICON: i32 = 11;
 pub const SM_CYICON: i32 = 12;
+pub const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
@@ -474,6 +477,26 @@ pub struct RECT {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct BITMAPINFOHEADER {
     pub biSize: DWORD,
@@ -683,6 +706,14 @@ pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 #[link(name = "user32")]
 extern "system" {
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn MonitorFromPoint(pt: POINT, dwFlags: DWORD) -> HMONITOR;
+    pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+    pub fn SystemParametersInfoW(
+        uiAction: UINT,
+        uiParam: UINT,
+        pvParam: *mut c_void,
+        fWinIni: UINT,
+    ) -> BOOL;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
@@ -1050,6 +1081,40 @@ extern "system" {
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Returns the desktop work area (`rcWork`, excluding taskbar) of the monitor containing `(px, py)`.
+pub fn work_area_for_point(px: i32, py: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi = MONITORINFO::default();
+            if GetMonitorInfoW(hmon, &mut mi) != 0
+                && mi.rcWork.right > mi.rcWork.left
+                && mi.rcWork.bottom > mi.rcWork.top
+            {
+                return mi.rcWork;
+            }
+        }
+        let mut work = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut c_void,
+            0,
+        ) != 0
+            && work.right > work.left
+            && work.bottom > work.top
+        {
+            return work;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        }
+    }
 }
 
 /// Loads the embedded OpenDive application icon (Win32 resource ID 1) at the requested size

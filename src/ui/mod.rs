@@ -168,6 +168,7 @@ const BOT_R: f32 = 14.0;
 
 const TIMER_ID: usize = 1;
 const SMOKE_TIMER_ID: usize = 2;
+const SNAP_TIMER_ID: usize = 3;
 const HOTKEY_ID: i32 = 0x5344;
 const WM_TRAY_ICON: win32::UINT = win32::WM_APP + 41;
 
@@ -274,6 +275,120 @@ impl RectF {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SnapAnim {
+    start_x: i32,
+    start_y: i32,
+    target_x: i32,
+    target_y: i32,
+    started: std::time::Instant,
+    duration_ms: f32,
+}
+
+/// Computes the 7 official Skydive-style dock anchor window origins `(win_x, win_y)` inside `work`:
+/// `[TopCenter, TopLeft, TopRight, BottomLeft, BottomCenter, BottomRight, ScreenCenter]`.
+fn snap_anchors_for_work_area(work: win32::RECT, scale: f32) -> [(i32, i32); 7] {
+    let pad_l = (TOP_X * scale).round() as i32;
+    let pad_t = (TOP_Y * scale).round() as i32;
+    let cap_w = (TOP_W * scale).round() as i32;
+    let cap_h = (TOP_H * scale).round() as i32;
+    let stack_h = ((BOT_Y + BOT_H - TOP_Y) * scale).round() as i32;
+    let margin_x = (18.0 * scale).round() as i32;
+    let margin_top = (16.0 * scale).round() as i32;
+    let margin_bot = (12.0 * scale).round() as i32;
+
+    let left_x = work.left + margin_x - pad_l;
+    let right_x = work.right - margin_x - cap_w - pad_l;
+    let center_x = work.left + ((work.right - work.left) - cap_w) / 2 - pad_l;
+
+    let top_y = work.top + margin_top - pad_t;
+    let bottom_y = (work.bottom - margin_bot - stack_h - pad_t).max(top_y);
+    let mid_y = work.top + ((work.bottom - work.top) - cap_h) / 2 - pad_t;
+
+    [
+        (center_x, top_y),
+        (left_x, top_y),
+        (right_x, top_y),
+        (left_x, bottom_y),
+        (center_x, bottom_y),
+        (right_x, bottom_y),
+        (center_x, mid_y),
+    ]
+}
+
+fn clamp_to_work_area(raw_x: i32, raw_y: i32, work: win32::RECT, scale: f32) -> (i32, i32) {
+    let pad_l = (TOP_X * scale).round() as i32;
+    let pad_t = (TOP_Y * scale).round() as i32;
+    let cap_w = (TOP_W * scale).round() as i32;
+    let cap_h = (TOP_H * scale).round() as i32;
+    let edge = (8.0 * scale).round() as i32;
+    let min_x = work.left + edge - pad_l;
+    let max_x = (work.right - edge - cap_w - pad_l).max(min_x);
+    let min_y = work.top + edge - pad_t;
+    let max_y = (work.bottom - edge - cap_h - pad_t).max(min_y);
+    (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+/// Live magnetic snap while dragging: locks onto any of the 7 corner/center anchors within 36 DIP,
+/// or aligns smoothly to horizontal/vertical screen center within 22 DIP.
+fn compute_drag_snap(raw_x: i32, raw_y: i32, work: win32::RECT, scale: f32) -> (i32, i32, bool) {
+    let (cx, cy) = clamp_to_work_area(raw_x, raw_y, work, scale);
+    let anchors = snap_anchors_for_work_area(work, scale);
+    let point_radius = 36.0 * scale;
+    let mut best: Option<(f32, (i32, i32))> = None;
+    for &(ax, ay) in &anchors {
+        let d = ((cx - ax) as f32).hypot((cy - ay) as f32);
+        if d <= point_radius && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, (ax, ay)));
+        }
+    }
+    if let Some((_, (sx, sy))) = best {
+        return (sx, sy, true);
+    }
+
+    // Gentle center-axis alignment magnets while moving vertically or horizontally
+    let axis_radius = 22.0 * scale;
+    let center_x = anchors[0].0;
+    let mid_y = anchors[6].1;
+    let mut out_x = cx;
+    let mut out_y = cy;
+    let mut snapped = false;
+    if ((cx - center_x).abs() as f32) <= axis_radius {
+        out_x = center_x;
+        snapped = true;
+    }
+    if ((cy - mid_y).abs() as f32) <= axis_radius {
+        out_y = mid_y;
+        snapped = true;
+    }
+    (out_x, out_y, snapped)
+}
+
+/// Release snap target (`snapSpring`): glides cleanly into the nearest corner or center anchor
+/// when released within 76 DIP of it, otherwise rests freely inside the monitor work area.
+fn compute_release_snap(cur_x: i32, cur_y: i32, work: win32::RECT, scale: f32) -> (i32, i32) {
+    let (cx, cy) = clamp_to_work_area(cur_x, cur_y, work, scale);
+    let anchors = snap_anchors_for_work_area(work, scale);
+    let catch_radius = 76.0 * scale;
+    let mut best: Option<(f32, (i32, i32))> = None;
+    for &(ax, ay) in &anchors {
+        let d = ((cx - ax) as f32).hypot((cy - ay) as f32);
+        if d <= catch_radius && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, (ax, ay)));
+        }
+    }
+    if let Some((_, target)) = best {
+        return target;
+    }
+    let center_x = anchors[0].0;
+    let out_x = if ((cx - center_x).abs() as f32) <= 28.0 * scale {
+        center_x
+    } else {
+        cx
+    };
+    (out_x, cy)
+}
+
 struct AppState {
     hwnd: win32::HWND,
     edit_hwnd: win32::HWND,
@@ -306,6 +421,8 @@ struct AppState {
 
     hover: Hit,
     dragging: bool,
+    snapped_during_drag: bool,
+    snap_anim: Option<SnapAnim>,
     drag_start_cursor: win32::POINT,
     drag_start_win: win32::POINT,
     tracking_leave: bool,
@@ -691,7 +808,6 @@ impl AppState {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
 
         let settings = self.shared.store.lock().unwrap().settings();
-        play_chime(ChimeKind::Start, settings.sound_effects);
         overlay::overlay().configure(
             settings.show_annotations,
             settings.annotations_in_capture,
@@ -895,6 +1011,7 @@ impl AppState {
                     self.dirty = true;
                 }
                 UiEvent::Live { status, .. } => {
+                    let was_live = matches!(self.phase, UiPhase::Live { .. });
                     self.phase = UiPhase::Live {
                         status,
                         working_title: String::new(),
@@ -906,6 +1023,15 @@ impl AppState {
                         stall_warning: None,
                         stall_dismissed: false,
                     };
+                    if !was_live {
+                        let sound = self
+                            .shared
+                            .store
+                            .lock()
+                            .map(|s| s.settings().sound_effects)
+                            .unwrap_or(true);
+                        play_chime(ChimeKind::Start, sound);
+                    }
                     self.dirty = true;
                 }
                 UiEvent::TaskLabel(lbl) => {
@@ -1007,9 +1133,19 @@ impl AppState {
                     }
                 }
                 UiEvent::Finished(msg) => {
+                    let was_live = matches!(self.phase, UiPhase::Live { .. });
                     self.session = None;
                     self.ui_rx = None;
                     self.phase = UiPhase::Finished(msg);
+                    if was_live {
+                        let sound = self
+                            .shared
+                            .store
+                            .lock()
+                            .map(|s| s.settings().sound_effects)
+                            .unwrap_or(true);
+                        play_chime(ChimeKind::Stop, sound);
+                    }
                     self.dirty = true;
                 }
                 UiEvent::Error(msg) => {
@@ -1447,11 +1583,18 @@ impl AppState {
                 },
             );
         }
-        // Subtle neutral 1px hairline border (`FlyoutBorderThemeBrush`) — NO permanent neon blue ring!
-        let hairline = if pal.dark {
+        // Subtle neutral 1px hairline border (`FlyoutBorderThemeBrush`) — softly highlights sky-blue while snapped to an anchor!
+        let hairline = if self.dragging && self.snapped_during_drag {
+            ColorF::rgba(146, 199, 249, 0.72)
+        } else if pal.dark {
             ColorF::rgba(255, 255, 255, 0.11)
         } else {
             ColorF::rgba(0, 0, 0, 0.09)
+        };
+        let border_w = if self.dragging && self.snapped_during_drag {
+            1.4 * s
+        } else {
+            1.0 * s
         };
         d2d.draw_rounded_rect(
             (TOP_X + 0.5) * s,
@@ -1460,7 +1603,7 @@ impl AppState {
             (TOP_H - 1.0) * s,
             (TOP_R - 0.5) * s,
             hairline,
-            1.0 * s,
+            border_w,
         );
         // Subtle top inner specular highlight (1px thin Fluent glass edge)
         d2d.fill_rounded_rect_linear_gradient(
@@ -2080,6 +2223,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             rt,
             hover: Hit::None,
             dragging: false,
+            snapped_during_drag: false,
+            snap_anim: None,
             drag_start_cursor: win32::POINT::default(),
             drag_start_win: win32::POINT::default(),
             tracking_leave: false,
@@ -2262,6 +2407,36 @@ unsafe extern "system" fn main_wnd_proc(
                 win32::PostMessageW(hwnd, win32::WM_CLOSE, 0, 0);
                 return 0;
             }
+            if wparam == SNAP_TIMER_ID {
+                if let Some(anim) = st.snap_anim {
+                    let t = (anim.started.elapsed().as_secs_f32() * 1000.0 / anim.duration_ms)
+                        .clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    st.win_x = anim.start_x
+                        + ((anim.target_x - anim.start_x) as f32 * ease).round() as i32;
+                    st.win_y = anim.start_y
+                        + ((anim.target_y - anim.start_y) as f32 * ease).round() as i32;
+                    win32::SetWindowPos(
+                        hwnd,
+                        win32::HWND_TOPMOST,
+                        st.win_x,
+                        st.win_y,
+                        0,
+                        0,
+                        win32::SWP_NOSIZE | win32::SWP_NOACTIVATE,
+                    );
+                    st.sync_edit_position();
+                    if t >= 1.0 {
+                        st.win_x = anim.target_x;
+                        st.win_y = anim.target_y;
+                        st.snap_anim = None;
+                        win32::KillTimer(hwnd, SNAP_TIMER_ID);
+                    }
+                } else {
+                    win32::KillTimer(hwnd, SNAP_TIMER_ID);
+                }
+                return 0;
+            }
             let fg = win32::GetForegroundWindow();
             if !fg.is_null() && !is_own_hwnd(fg) {
                 LAST_EXTERNAL_FG_HWND.store(fg as isize, Ordering::Release);
@@ -2289,8 +2464,14 @@ unsafe extern "system" fn main_wnd_proc(
             if st.dragging {
                 let mut pt = win32::POINT::default();
                 win32::GetCursorPos(&mut pt);
-                st.win_x = st.drag_start_win.x + (pt.x - st.drag_start_cursor.x);
-                st.win_y = st.drag_start_win.y + (pt.y - st.drag_start_cursor.y);
+                let raw_x = st.drag_start_win.x + (pt.x - st.drag_start_cursor.x);
+                let raw_y = st.drag_start_win.y + (pt.y - st.drag_start_cursor.y);
+                let work = win32::work_area_for_point(pt.x, pt.y);
+                let (nx, ny, snapped) = compute_drag_snap(raw_x, raw_y, work, st.scale);
+                let snap_changed = snapped != st.snapped_during_drag;
+                st.snapped_during_drag = snapped;
+                st.win_x = nx;
+                st.win_y = ny;
                 win32::SetWindowPos(
                     hwnd,
                     win32::HWND_TOPMOST,
@@ -2301,6 +2482,9 @@ unsafe extern "system" fn main_wnd_proc(
                     win32::SWP_NOSIZE | win32::SWP_NOACTIVATE,
                 );
                 st.sync_edit_position();
+                if snap_changed {
+                    st.render();
+                }
                 return 0;
             }
             let lx = (lparam & 0xFFFF) as i16 as f32 / st.scale;
@@ -2392,7 +2576,10 @@ unsafe extern "system" fn main_wnd_proc(
                     if matches!(st.phase, UiPhase::Live { safety_blocked: None, stall_warning: None, .. }) {
                         popups::open_task_notes_window(st.shared.clone());
                     } else {
+                        st.snap_anim = None;
+                        win32::KillTimer(hwnd, SNAP_TIMER_ID);
                         st.dragging = true;
+                        st.snapped_during_drag = false;
                         win32::GetCursorPos(&mut st.drag_start_cursor);
                         st.drag_start_win = win32::POINT {
                             x: st.win_x,
@@ -2402,7 +2589,10 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
                 Hit::Drag => {
+                    st.snap_anim = None;
+                    win32::KillTimer(hwnd, SNAP_TIMER_ID);
                     st.dragging = true;
+                    st.snapped_during_drag = false;
                     win32::GetCursorPos(&mut st.drag_start_cursor);
                     st.drag_start_win = win32::POINT {
                         x: st.win_x,
@@ -2417,7 +2607,27 @@ unsafe extern "system" fn main_wnd_proc(
         win32::WM_LBUTTONUP => {
             if st.dragging {
                 st.dragging = false;
+                let was_snapped = st.snapped_during_drag;
+                st.snapped_during_drag = false;
                 win32::ReleaseCapture();
+                let mut pt = win32::POINT::default();
+                win32::GetCursorPos(&mut pt);
+                let work = win32::work_area_for_point(pt.x, pt.y);
+                let (tx, ty) = compute_release_snap(st.win_x, st.win_y, work, st.scale);
+                if tx != st.win_x || ty != st.win_y {
+                    st.snap_anim = Some(SnapAnim {
+                        start_x: st.win_x,
+                        start_y: st.win_y,
+                        target_x: tx,
+                        target_y: ty,
+                        started: std::time::Instant::now(),
+                        duration_ms: 180.0,
+                    });
+                    win32::SetTimer(hwnd, SNAP_TIMER_ID, 12, ptr::null());
+                }
+                if was_snapped {
+                    st.render();
+                }
             }
             return 0;
         }
@@ -2437,6 +2647,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         win32::WM_CLOSE => {
             win32::KillTimer(hwnd, TIMER_ID);
+            win32::KillTimer(hwnd, SNAP_TIMER_ID);
             st.remove_tray_icon();
             let _ = win32::UnregisterHotKey(hwnd, HOTKEY_ID);
             st.stop_session_internal();
@@ -2467,5 +2678,66 @@ fn shorten_error(msg: &str) -> String {
         s
     } else {
         first_line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnetic_snap_locks_to_corners_and_center_and_respects_work_area() {
+        let work = win32::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032, // excludes 48px taskbar
+        };
+        let scale = 1.0f32;
+        let anchors = snap_anchors_for_work_area(work, scale);
+        let [top_center, top_left, top_right, bot_left, bot_center, bot_right, screen_center] =
+            anchors;
+
+        // Top-left magnetic pull while dragging (within 36px)
+        let (x, y, snapped) = compute_drag_snap(top_left.0 + 18, top_left.1 + 12, work, scale);
+        assert!(snapped);
+        assert_eq!((x, y), top_left);
+
+        // Screen-center magnetic pull while dragging
+        let (x, y, snapped) =
+            compute_drag_snap(screen_center.0 - 20, screen_center.1 + 15, work, scale);
+        assert!(snapped);
+        assert_eq!((x, y), screen_center);
+
+        // Release catch zone (within 76px) glides into bottom-right corner
+        let (rx, ry) = compute_release_snap(bot_right.0 - 52, bot_right.1 - 38, work, scale);
+        assert_eq!((rx, ry), bot_right);
+
+        // Release catch zone glides into top-center and bottom-center
+        assert_eq!(
+            compute_release_snap(top_center.0 + 40, top_center.1 + 45, work, scale),
+            top_center
+        );
+        assert_eq!(
+            compute_release_snap(bot_center.0 - 30, bot_center.1 - 40, work, scale),
+            bot_center
+        );
+        assert_eq!(
+            compute_release_snap(top_right.0 - 40, top_right.1 + 35, work, scale),
+            top_right
+        );
+        assert_eq!(
+            compute_release_snap(bot_left.0 + 45, bot_left.1 - 35, work, scale),
+            bot_left
+        );
+
+        // Free drop far from corners & center stays freely parked
+        let free_x = top_left.0 + 260;
+        let free_y = top_left.1 + 260;
+        assert_eq!(compute_release_snap(free_x, free_y, work, scale), (free_x, free_y));
+
+        // Bottom anchors stay cleanly above the taskbar work area bottom (including TaskPill)
+        let bot_pill_bottom = bot_right.1 + (BOT_Y + BOT_H).round() as i32;
+        assert!(bot_pill_bottom < work.bottom);
     }
 }
