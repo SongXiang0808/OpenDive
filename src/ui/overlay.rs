@@ -344,6 +344,26 @@ struct HitTarget {
     is_light_chrome: bool,
     is_label_card: bool,
     has_explicit_bg: bool,
+    /// Giant screen-spanning backdrop frame (`>= 65%` of screen area): Tier 2 read-only for AI.
+    is_backdrop: bool,
+}
+
+/// Tiered AI self-interaction classification for screen points over `OpenDiveOverlay`.
+///
+/// - **Tier 0 (`ProtectedChrome`)**: Floating pill, edit box, review modal, native popups — handled
+///   upstream by `ui::is_point_in_protected_ui` / `is_own_hwnd`, always strictly self-locked.
+/// - **Tier 1 (`DraggableBody` / `CloseButton`)**: Label cards, pen/highlighter strokes, platters,
+///   shape borders, compact shapes/groups, and visible `×` dismiss buttons — AI may drag them with
+///   the left button or click `×` to close, while ordinary clicks/right-clicks/scrolls still pass
+///   through to the real desktop app underneath.
+/// - **Tier 2 (`Passthrough`)**: Giant backdrop frames (`>= 65%` screen area), hollow interior of
+///   large unhovered frames (`> 240px`), confirm target rings, click ripples, and empty space —
+///   never hijacks AI drags or clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAiTarget {
+    Passthrough,
+    DraggableBody(u64),
+    CloseButton(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,6 +497,62 @@ impl OverlayScene {
             }
         }
         OverlayHitResult::None
+    }
+
+    /// Tiered AI self-interaction hit-test: separates Tier 1 draggable/closable annotations
+    /// from Tier 2 passthrough surfaces (giant backdrops, large unhovered hollow interiors,
+    /// confirm rings, click ripples, and blank canvas).
+    fn classify_ai_target(&self, px: f32, py: f32) -> OverlayAiTarget {
+        if !self.enabled {
+            return OverlayAiTarget::Passthrough;
+        }
+        // 1. Prioritize visible `×` close badge on currently hovered or selected Tier 1 targets.
+        for active_uid in [self.hovered_uid, self.selected_uid].into_iter().flatten() {
+            if let Some(t) = self
+                .hit_targets
+                .iter()
+                .find(|h| h.key_uid == active_uid && !h.is_backdrop)
+            {
+                let d = (px - t.close_cx).hypot(py - t.close_cy);
+                if d <= t.close_r + 5.0 {
+                    return OverlayAiTarget::CloseButton(t.key_uid);
+                }
+            }
+        }
+        // 2. Check front-most to back-most Tier 1 draggable annotation targets.
+        for t in self.hit_targets.iter().rev() {
+            if t.is_backdrop {
+                // Tier 2: giant screen-spanning backdrop frames never hijack AI drags.
+                continue;
+            }
+            let (x, y, w, h) = t.rect;
+            let pad = if t.is_label_card { 4.0 } else { 8.0 };
+            if px < x - pad || px > x + w + pad || py < y - pad || py > y + h + pad {
+                continue;
+            }
+            // Label cards are always Tier 1 draggable anywhere on the card.
+            if t.is_label_card {
+                return OverlayAiTarget::DraggableBody(t.key_uid);
+            }
+            // Already hovered/selected or compact (<= 240x240) shapes & groups are draggable anywhere inside.
+            if self.hovered_uid == Some(t.key_uid)
+                || self.selected_uid == Some(t.key_uid)
+                || (w <= 240.0 && h <= 240.0)
+            {
+                return OverlayAiTarget::DraggableBody(t.key_uid);
+            }
+            // For large unhovered non-label frames (> 240px), only grabbing a painted stroke/border/filled
+            // surface starts an annotation drag — empty hollow interior passes through to desktop UI!
+            let hits_member = self
+                .primitives
+                .iter()
+                .zip(self.primitive_uids.iter())
+                .any(|(prim, uid)| t.uids.contains(uid) && primitive_ai_drag_hit(prim, px, py));
+            if hits_member {
+                return OverlayAiTarget::DraggableBody(t.key_uid);
+            }
+        }
+        OverlayAiTarget::Passthrough
     }
 
     fn remove_uids(&mut self, uids: &[u64]) -> bool {
@@ -877,6 +953,136 @@ impl OverlayController {
             s.drag_state = None;
             s.revision = s.revision.wrapping_add(1);
         }
+    }
+
+    /// Classifies a screen point for tiered AI self-interaction (Tier 1 draggable/closable vs Tier 2 passthrough).
+    pub fn classify_ai_target(&self, sx: i32, sy: i32) -> OverlayAiTarget {
+        self.scene
+            .lock()
+            .map(|s| s.classify_ai_target(sx as f32, sy as f32))
+            .unwrap_or(OverlayAiTarget::Passthrough)
+    }
+
+    /// Syncs visual hover chrome (`×` badge + subtle grab outline) when the AI moves the pointer.
+    pub fn sync_ai_hover(&self, sx: i32, sy: i32) {
+        if let Ok(mut s) = self.scene.lock() {
+            if s.drag_state.is_some() {
+                return;
+            }
+            let (next_hover, next_close) = match s.classify_ai_target(sx as f32, sy as f32) {
+                OverlayAiTarget::CloseButton(u) => (Some(u), true),
+                OverlayAiTarget::DraggableBody(u) => (Some(u), false),
+                OverlayAiTarget::Passthrough => (None, false),
+            };
+            if s.hovered_uid != next_hover || s.hovered_close != next_close {
+                s.hovered_uid = next_hover;
+                s.hovered_close = next_close;
+                s.revision = s.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Begins a Tier 1 AI annotation drag at screen coordinate `(sx, sy)`.
+    /// Returns `true` if a Tier 1 draggable annotation was grabbed, `false` for Tier 2 / empty space.
+    pub fn begin_ai_drag(&self, sx: i32, sy: i32) -> bool {
+        if let Ok(mut s) = self.scene.lock() {
+            if let OverlayAiTarget::DraggableBody(uid) = s.classify_ai_target(sx as f32, sy as f32)
+            {
+                if let Some(target) = s.hit_targets.iter().find(|h| h.key_uid == uid).cloned() {
+                    s.selected_uid = Some(target.key_uid);
+                    s.hovered_uid = Some(target.key_uid);
+                    s.hovered_close = false;
+                    s.drag_state = Some(OverlayDragState {
+                        key_uid: target.key_uid,
+                        uids: target.uids,
+                        is_label_card: target.is_label_card,
+                        has_explicit_bg: target.has_explicit_bg,
+                        last_x: sx,
+                        last_y: sy,
+                        moved_dist: 0.0,
+                    });
+                    s.revision = s.revision.wrapping_add(1);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Translates the currently AI-dragged Tier 1 annotation (or group) to screen coordinate `(sx, sy)`.
+    pub fn update_ai_drag(&self, sx: i32, sy: i32) -> bool {
+        if let Ok(mut s) = self.scene.lock() {
+            if let Some(mut drag) = s.drag_state.take() {
+                let dx = (sx - drag.last_x) as f32;
+                let dy = (sy - drag.last_y) as f32;
+                drag.last_x = sx;
+                drag.last_y = sy;
+                drag.moved_dist += dx.hypot(dy);
+                let uids = drag.uids.clone();
+                s.drag_state = Some(drag);
+                s.translate_uids(&uids, dx, dy);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Finishes an active AI annotation drag and refreshes adaptive frosted backdrop tint for moved label cards.
+    pub fn end_ai_drag(&self) {
+        let finished = if let Ok(mut s) = self.scene.lock() {
+            let d = s.drag_state.take();
+            if d.is_some() {
+                let rect = d.as_ref().and_then(|dd| {
+                    s.hit_targets
+                        .iter()
+                        .find(|h| h.key_uid == dd.key_uid)
+                        .map(|h| h.rect)
+                });
+                // Clear sticky AI selection ring on drop; `hovered_uid` stays synced until pointer moves off.
+                s.selected_uid = None;
+                s.revision = s.revision.wrapping_add(1);
+                d.map(|dd| (dd, rect))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((drag, maybe_rect)) = finished {
+            if drag.is_label_card && !drag.has_explicit_bg && drag.moved_dist > 18.0 {
+                if let Some((rx, ry, rw, rh)) = maybe_rect {
+                    let sample_y = if ry > 28.0 {
+                        (ry - 18.0) as i32
+                    } else {
+                        (ry + rh + 8.0) as i32
+                    };
+                    let sampled = win32::sample_screen_region_rgb(
+                        rx as i32,
+                        sample_y,
+                        (rw as i32).clamp(48, 420),
+                        14,
+                    );
+                    if let Ok(mut s) = self.scene.lock() {
+                        s.update_label_sampled_bg(&drag.uids, sampled);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dismisses a Tier 1 annotation (or overlapping annotation group) when the AI clicks its `×` badge.
+    pub fn dismiss_ai_target(&self, key_uid: u64) -> bool {
+        if let Ok(mut s) = self.scene.lock() {
+            let uids = s
+                .hit_targets
+                .iter()
+                .find(|h| h.key_uid == key_uid && !h.is_backdrop)
+                .map(|h| h.uids.clone());
+            if let Some(uids) = uids {
+                return s.remove_uids(&uids);
+            }
+        }
+        false
     }
 
     /// Temporarily forces the interactive annotation overlay completely click-through
@@ -2761,6 +2967,7 @@ fn group_non_label_primitives_into_targets(
         let mut uids = Vec::with_capacity(members.len());
         let mut key_uid = u64::MAX;
         let mut is_light_chrome = false;
+        let mut is_backdrop = false;
         let mut pad = 4.0f32;
         for idx in members {
             let e = &entries[idx];
@@ -2770,6 +2977,9 @@ fn group_non_label_primitives_into_targets(
             y1 = y1.max(e.bounds.3);
             uids.push(e.uid);
             key_uid = key_uid.min(e.uid);
+            if e.is_backdrop {
+                is_backdrop = true;
+            }
             if !matches!(e.prim, DrawPrimitive::Platter { .. } | DrawPrimitive::Rect { .. }) {
                 pad = pad.max(10.0);
             }
@@ -2801,9 +3011,75 @@ fn group_non_label_primitives_into_targets(
             is_light_chrome,
             is_label_card: false,
             has_explicit_bg: false,
+            is_backdrop,
         });
     }
     out
+}
+
+/// Geometry check for large (`> 240px`) unhovered non-label primitives: returns `true` when
+/// `(px, py)` touches a painted stroke, border, or filled surface (Tier 1 draggable) and `false`
+/// in empty hollow interiors (Tier 2 passthrough so AI can drag desktop UI inside large frames).
+fn primitive_ai_drag_hit(prim: &DrawPrimitive, px: f32, py: f32) -> bool {
+    match prim {
+        DrawPrimitive::Label { .. } => true,
+        DrawPrimitive::Platter { x1, y1, x2, y2, .. } => {
+            px >= x1 - 6.0 && px <= x2 + 6.0 && py >= y1 - 6.0 && py <= y2 + 6.0
+        }
+        DrawPrimitive::Polyline { points, width, .. }
+        | DrawPrimitive::BgPolyline { points, width, .. } => {
+            let tol = (width * 0.5 + 14.0).max(16.0);
+            point_to_polyline_dist(px, py, points) <= tol
+        }
+        DrawPrimitive::Rect {
+            x1,
+            y1,
+            x2,
+            y2,
+            fill,
+            width,
+            ..
+        } => {
+            if fill.is_some() {
+                return px >= x1 - 6.0 && px <= x2 + 6.0 && py >= y1 - 6.0 && py <= y2 + 6.0;
+            }
+            let tol = (width * 0.5 + 14.0).max(16.0);
+            let near_x = px >= x1 - tol && px <= x2 + tol;
+            let near_y = py >= y1 - tol && py <= y2 + tol;
+            let on_edge = (near_y && ((px - x1).abs() <= tol || (px - x2).abs() <= tol))
+                || (near_x && ((py - y1).abs() <= tol || (py - y2).abs() <= tol));
+            if on_edge {
+                return true;
+            }
+            (x2 - x1) <= 240.0 && (y2 - y1) <= 240.0 && px >= *x1 && px <= *x2 && py >= *y1 && py <= *y2
+        }
+        DrawPrimitive::Circle {
+            cx,
+            cy,
+            r,
+            fill,
+            width,
+            ..
+        } => {
+            let d = (px - cx).hypot(py - cy);
+            if fill.is_some() {
+                return d <= r + 10.0;
+            }
+            let tol = (width * 0.5 + 14.0).max(16.0);
+            (d - r).abs() <= tol || (*r <= 120.0 && d <= r + 10.0)
+        }
+        DrawPrimitive::Arc {
+            cx,
+            cy,
+            r,
+            width,
+            ..
+        } => {
+            let d = (px - cx).hypot(py - cy);
+            let tol = (width * 0.5 + 14.0).max(16.0);
+            (d - r).abs() <= tol || (*r <= 120.0 && d <= r + 10.0)
+        }
+    }
 }
 
 fn render_annotation_interaction_chrome(
@@ -3287,6 +3563,7 @@ fn render_label_card_d2d(
         is_light_chrome: style.is_light,
         is_label_card: true,
         has_explicit_bg: first.bg.is_some(),
+        is_backdrop: false,
     })
 }
 
@@ -3893,5 +4170,93 @@ mod tests {
         // Closing the group removes all 3 overlapping shapes while keeping the distant circle!
         assert!(s.remove_uids(&cluster.uids));
         assert_eq!(s.primitives.len(), 1);
+    }
+
+    #[test]
+    fn tiered_ai_annotation_policy_allows_tier1_drags_and_passes_through_tier2() {
+        let ctrl = OverlayController::new();
+        // Tier 1a: Label card at (160, 140)
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"text1","color":"white","size":22.0,"points":["160,140"],"text":"可拖动的回应卡片"}),
+            Some("lbl1"), 1280, 720, 0, 0, 1280, 720,
+        );
+        // Tier 1b: Compact hollow circle at (420, 320, r=42)
+        ctrl.apply_command_to_scene(
+            &json!({"type":"circle","cx":420,"cy":320,"r":42,"color":"cyan","width":3.0}),
+            Some("c_small"), 1280, 720, 0, 0, 1280, 720,
+        );
+        // Large hollow framing box (360x300) at (640..1000, 180..480): border=Tier 1, hollow center=Tier 2
+        ctrl.apply_command_to_scene(
+            &json!({"type":"rect","x1":640,"y1":180,"x2":1000,"y2":480,"color":"yellow","width":3.0}),
+            Some("big_frame"), 1280, 720, 0, 0, 1280, 720,
+        );
+        // Tier 2: Giant screen-wide backdrop frame (>= 65% of 1280x720) -> never AI-draggable
+        ctrl.apply_command_to_scene(
+            &json!({"type":"rect","x1":20,"y1":20,"x2":1260,"y2":700,"color":"blue","width":2.0}),
+            Some("backdrop"), 1280, 720, 0, 0, 1280, 720,
+        );
+
+        let mut surf = D2dSurface::new(1280, 720).expect("d2d");
+        let timed: Vec<(u64, DrawPrimitive, f32)> = {
+            let mut s = ctrl.scene.lock().unwrap();
+            s.ensure_parallel_vecs(Instant::now());
+            s.primitives
+                .iter()
+                .zip(s.primitive_uids.iter())
+                .map(|(p, &u)| (u, p.clone(), 2.0))
+                .collect()
+        };
+        let targets = render_overlay_scene_d2d(&mut surf, &timed, None, false, None, None, None, None, &[])
+            .expect("render");
+        {
+            let mut s = ctrl.scene.lock().unwrap();
+            s.hit_targets = targets.clone();
+        }
+
+        // Giant backdrop border is Tier 2 -> Passthrough (never hijacks AI drags)
+        assert_eq!(ctrl.classify_ai_target(20, 360), OverlayAiTarget::Passthrough);
+
+        // Large unhovered hollow frame: empty center (820, 330) -> Tier 2 Passthrough!
+        assert_eq!(ctrl.classify_ai_target(820, 330), OverlayAiTarget::Passthrough);
+        // Large hollow frame border (640, 330) -> Tier 1 DraggableBody!
+        assert!(matches!(
+            ctrl.classify_ai_target(640, 330),
+            OverlayAiTarget::DraggableBody(_)
+        ));
+
+        // Compact hollow circle center (420, 320) -> Tier 1 DraggableBody!
+        assert!(matches!(
+            ctrl.classify_ai_target(420, 320),
+            OverlayAiTarget::DraggableBody(_)
+        ));
+
+        // Label card: drag moves it cleanly, hover reveals `×`, and dismiss removes it
+        let card = targets.iter().find(|t| t.is_label_card).expect("label target").clone();
+        let cx = (card.rect.0 + 30.0) as i32;
+        let cy = (card.rect.1 + 14.0) as i32;
+        assert_eq!(ctrl.classify_ai_target(cx, cy), OverlayAiTarget::DraggableBody(card.key_uid));
+        assert!(ctrl.begin_ai_drag(cx, cy));
+        assert!(ctrl.update_ai_drag(cx + 90, cy + 45));
+        ctrl.end_ai_drag();
+        {
+            let s = ctrl.scene.lock().unwrap();
+            match &s.primitives[0] {
+                DrawPrimitive::Label { x, y, .. } => {
+                    assert!((*x - 250.0).abs() < 0.5 && (*y - 185.0).abs() < 0.5);
+                }
+                other => panic!("expected moved label, got {:?}", other),
+            }
+        }
+
+        // Hover moved card -> `×` badge becomes Tier 1 CloseButton -> dismiss removes label
+        let close_x = (card.close_cx + 90.0) as i32;
+        let close_y = (card.close_cy + 45.0) as i32;
+        ctrl.sync_ai_hover(cx + 90, cy + 45);
+        assert_eq!(
+            ctrl.classify_ai_target(close_x, close_y),
+            OverlayAiTarget::CloseButton(card.key_uid)
+        );
+        assert!(ctrl.dismiss_ai_target(card.key_uid));
+        assert_eq!(ctrl.scene.lock().unwrap().primitives.len(), 3);
     }
 }

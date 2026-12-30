@@ -64,6 +64,35 @@ pub fn is_own_hwnd(hwnd: win32::HWND) -> bool {
     }
 }
 
+/// Tier 0 hard self-lock check: returns `true` when screen coordinate `(sx, sy)` falls inside
+/// OpenDive's protected chrome (floating composer pill, input edit control, or any open high-risk
+/// review modal). AI pointer actions may NEVER click or drag anything inside Tier 0 surfaces.
+pub fn is_point_in_protected_ui(sx: i32, sy: i32) -> bool {
+    if review_modal::any_modal_contains_point(sx, sy) {
+        return true;
+    }
+    for slot in [&PILL_HWND_RAW, &EDIT_HWND_RAW] {
+        let raw = slot.load(Ordering::Acquire);
+        if raw == 0 {
+            continue;
+        }
+        let hw = raw as win32::HWND;
+        let mut r = win32::RECT::default();
+        unsafe {
+            if win32::IsWindowVisible(hw) != 0
+                && win32::GetWindowRect(hw, &mut r) != 0
+                && sx >= r.left
+                && sx < r.right
+                && sy >= r.top
+                && sy < r.bottom
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn last_external_foreground_hwnd() -> Option<win32::HWND> {
     let raw = LAST_EXTERNAL_FG_HWND.load(Ordering::Acquire);
     if raw != 0 {

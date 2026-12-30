@@ -114,6 +114,8 @@ pub struct CommandExecutor {
     pub dry_run: bool,
     pub shared_state: Option<Arc<SharedAppState>>,
     pub interactive_mode: bool,
+    /// Active Tier 1 AI annotation drag on `OpenDiveOverlay` (for path or stateful `hold`/`drag` -> `move` -> `release`).
+    ai_overlay_drag_active: bool,
     /// Command ID currently being executed (forwarded to overlay so streaming `begin`/`delta`/`ready` deduplicate).
     pub active_command_id: Option<String>,
 }
@@ -167,6 +169,7 @@ impl CommandExecutor {
                 .unwrap_or(false),
             shared_state: None,
             interactive_mode: false,
+            ai_overlay_drag_active: false,
             active_command_id: None,
         }
     }
@@ -570,20 +573,73 @@ impl CommandExecutor {
                 let (nx,ny)=match self.checked_xy(cmd){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,None)};
                 if self.frame_authority.is_some(){let p=match self.target_pin((nx,ny),false){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some((nx,ny)))};if let Err(e)=self.verify_point_visual(&p){return self.pointer_failure(e,Some((nx,ny)))}}
                 let speed=read_f64_any(cmd,&["speed","rate"]).filter(|&x|x>=1.0);
-                match self.do_move_with_speed(nx,ny,speed){Ok(())=>ExecOutcome::ok(format!("move({},{})",self.cur_x,self.cur_y)),Err(e)=>self.pointer_failure(e,Some((nx,ny)))}
+                match self.do_move_with_speed(nx,ny,speed){
+                    Ok(())=>{
+                        if !self.dry_run
+                            && self.target_hwnd.is_none()
+                            && self.frame_authority.is_none()
+                            && !self.ai_overlay_drag_active
+                            && self.held_buttons.is_empty()
+                        {
+                            let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+                            if !ui::is_point_in_protected_ui(sx, sy) {
+                                ui::overlay::overlay().sync_ai_hover(sx, sy);
+                            }
+                        }
+                        ExecOutcome::ok(format!("move({},{})",self.cur_x,self.cur_y))
+                    }
+                    Err(e)=>self.pointer_failure(e,Some((nx,ny)))
+                }
             }
             "click" | "double_click" | "right_click" | "middle_click" => {
                 if !self.dry_run && self.target_hwnd.is_none() && cmd.get("x").is_none() && cmd.get("y").is_none() {
                     self.sync_actual_frame();
                 }
                 let pt=match self.checked_xy(cmd){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,None)};
-                let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
-                if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
-                if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
                 let btn=match ctype{"right_click"=>"right","middle_click"=>"middle",_=>cmd.get("button").and_then(|v|v.as_str()).unwrap_or("left")};
                 if !matches!(btn,"left"|"right"|"middle"){return self.pointer_failure(PointerFault::Failed("invalid_button"),Some(pt))}
                 let count=if ctype=="double_click"{2}else{cmd.get("count").and_then(|v|v.as_u64()).unwrap_or(1).clamp(1,5) as u32};
                 let mod_vks:Vec<u16>=extract_str_list(cmd.get("modifiers")).iter().filter_map(|m|map_vk(m)).collect();
+                // Tier 1 annotation dismiss: a plain left single-click specifically targeting a
+                // visible annotation `×` badge closes that annotation/group without clicking through.
+                // Clicking an annotation body (or right/middle/double-click) ALWAYS passes through to desktop UI!
+                if ctype == "click"
+                    && btn == "left"
+                    && count == 1
+                    && mod_vks.is_empty()
+                    && !self.dry_run
+                    && self.target_hwnd.is_none()
+                    && self.frame_authority.is_none()
+                {
+                    let (sx, sy) = self.frame_to_screen(pt.0, pt.1);
+                    if !ui::is_point_in_protected_ui(sx, sy) {
+                        if let ui::overlay::OverlayAiTarget::CloseButton(uid) =
+                            ui::overlay::overlay().classify_ai_target(sx, sy)
+                        {
+                            if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                                if let Err(e) = self.do_move_with_speed(pt.0, pt.1, None) {
+                                    return self.pointer_failure(e, Some(pt));
+                                }
+                            }
+                            if ui::overlay::overlay().dismiss_ai_target(uid) {
+                                if self.interactive_mode {
+                                    ui::overlay::overlay().trigger_click_ripple(sx, sy, "left");
+                                }
+                                logx::info(
+                                    "CMD",
+                                    &format!("Tier-1 AI dismissed annotation group uid={} at ({},{})", uid, sx, sy),
+                                );
+                                return ExecOutcome::ok(format!(
+                                    "click_annotation_close(@{},{})",
+                                    self.cur_x, self.cur_y
+                                ));
+                            }
+                        }
+                    }
+                }
+                let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
+                if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
+                if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
                 let mut own_mods=Vec::new();
                 let mut result=Ok(());
                 for &vk in &mod_vks{
@@ -610,12 +666,51 @@ impl CommandExecutor {
                 let path=self.resolve_drag_points(cmd);
                 if path.len()>=2{
                     let last=*path.last().unwrap();
+                    // Tier 1 AI annotation drag: left-button drags starting on a draggable annotation
+                    // (outside Tier 0 protected UI and Tier 2 giant backdrops / hollow interiors)
+                    // smoothly move the annotation along the exact 125 Hz path without clicking desktop apps.
+                    if btn == "left"
+                        && !self.dry_run
+                        && self.target_hwnd.is_none()
+                        && self.frame_authority.is_none()
+                    {
+                        let (sx0, sy0) = self.frame_to_screen(path[0].0, path[0].1);
+                        if !ui::is_point_in_protected_ui(sx0, sy0)
+                            && matches!(
+                                ui::overlay::overlay().classify_ai_target(sx0, sy0),
+                                ui::overlay::OverlayAiTarget::DraggableBody(_)
+                            )
+                        {
+                            return match self.do_overlay_drag(&path, speed) {
+                                Ok(()) => ExecOutcome::ok(format!(
+                                    "drag_annotation({:?}->({},{}))",
+                                    path[0], last.0, last.1
+                                )),
+                                Err(e) => self.pointer_failure(e, Some(last)),
+                            };
+                        }
+                    }
                     return match self.do_drag(&path,btn,speed){
                         Ok(())=>ExecOutcome::ok(format!("drag({:?}->({},{}))",path[0],last.0,last.1)),
                         Err(e)=>self.pointer_failure(e,Some(last)),
                     }
                 }
                 if has_coord_spec{return ExecOutcome::failed("drag requires at least 2 valid waypoints".into(),"invalid_drag_path")}
+                if btn == "left"
+                    && !self.dry_run
+                    && self.target_hwnd.is_none()
+                    && self.frame_authority.is_none()
+                    && !self.held_buttons.contains(btn)
+                    && !self.ai_overlay_drag_active
+                {
+                    let (sx, sy) = self.frame_to_screen(self.cur_x, self.cur_y);
+                    if !ui::is_point_in_protected_ui(sx, sy)
+                        && ui::overlay::overlay().begin_ai_drag(sx, sy)
+                    {
+                        self.ai_overlay_drag_active = true;
+                        return ExecOutcome::ok("drag_hold_annotation(left)".to_string());
+                    }
+                }
                 if !self.held_buttons.contains(btn){
                     let pt=(self.cur_x,self.cur_y);let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
                     if let Err(e)=self.begin_mouse(btn,&pin){return self.pointer_failure(e,Some(pt))}
@@ -749,11 +844,49 @@ impl CommandExecutor {
                 }
 
                 let pt=match self.checked_xy(cmd){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,None)};
+                let btn=cmd.get("button").and_then(|v|v.as_str()).unwrap_or("left");
+                if !matches!(btn,"left"|"right"|"middle"){return self.pointer_failure(PointerFault::Failed("invalid_button"),Some(pt))}
+                // Tier 1 stateful hold on a draggable annotation (for `hold` -> `move` -> `release`).
+                if btn == "left"
+                    && !self.dry_run
+                    && self.target_hwnd.is_none()
+                    && self.frame_authority.is_none()
+                    && !self.held_buttons.contains(btn)
+                    && !self.ai_overlay_drag_active
+                {
+                    let (sx, sy) = self.frame_to_screen(pt.0, pt.1);
+                    if !ui::is_point_in_protected_ui(sx, sy)
+                        && matches!(
+                            ui::overlay::overlay().classify_ai_target(sx, sy),
+                            ui::overlay::OverlayAiTarget::DraggableBody(_)
+                        )
+                    {
+                        if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                            if let Err(e) = self.do_move_with_speed(pt.0, pt.1, None) {
+                                return self.pointer_failure(e, Some(pt));
+                            }
+                        }
+                        if ui::overlay::overlay().begin_ai_drag(sx, sy) {
+                            self.ai_overlay_drag_active = true;
+                            if let Some(ms) = explicit_ms {
+                                self.cancellable_sleep(ms.clamp(20, 5000) as u64);
+                                let cancelled = self.is_interrupted();
+                                self.ai_overlay_drag_active = false;
+                                ui::overlay::overlay().end_ai_drag();
+                                if cancelled {
+                                    return self.pointer_failure(
+                                        PointerFault::Partial("cancelled_after_down"),
+                                        Some(pt),
+                                    );
+                                }
+                            }
+                            return ExecOutcome::ok("hold_annotation(btn=left)".to_string());
+                        }
+                    }
+                }
                 let pin=match self.commit_pin(pt){Ok(p)=>p,Err(e)=>return self.pointer_failure(e,Some(pt))};
                 if let Err(e)=self.verify_point_visual(&pin){return self.pointer_failure(e,Some(pt))}
                 if cmd.get("x").is_some()||cmd.get("y").is_some(){if let Err(e)=self.do_move_with_speed(pt.0,pt.1,None){return self.pointer_failure(e,Some(pt));}}
-                let btn=cmd.get("button").and_then(|v|v.as_str()).unwrap_or("left");
-                if !matches!(btn,"left"|"right"|"middle"){return self.pointer_failure(PointerFault::Failed("invalid_button"),Some(pt))}
                 if !self.held_buttons.contains(btn){
                     if let Err(e)=self.begin_mouse(btn,&pin){return self.pointer_failure(e,Some(pt));}
                 }
@@ -777,6 +910,13 @@ impl CommandExecutor {
                     return ExecOutcome::ok(format!("release({})", key));
                 }
                 if let Some(btn) = cmd.get("button").and_then(|v| v.as_str()) {
+                    if btn == "left" && self.ai_overlay_drag_active {
+                        self.ai_overlay_drag_active = false;
+                        if !self.dry_run {
+                            ui::overlay::overlay().end_ai_drag();
+                        }
+                        return ExecOutcome::ok("release_annotation(btn=left)".to_string());
+                    }
                     return if self.release_mouse(btn){ExecOutcome::ok(format!("release(btn={})",btn))}else{self.pointer_failure(PointerFault::Partial("button_release_failed"),None)};
                 }
                 if self.release_all(){ExecOutcome::ok("release_all()".into())}else{self.pointer_failure(PointerFault::Partial("owned_release_failed"),None)}
@@ -1235,6 +1375,12 @@ impl CommandExecutor {
 
     pub fn release_all(&mut self)->bool {
         let mut ok=true;
+        if self.ai_overlay_drag_active {
+            self.ai_overlay_drag_active = false;
+            if !self.dry_run {
+                ui::overlay::overlay().end_ai_drag();
+            }
+        }
         let keys:Vec<u16>=self.held_keys.iter().copied().collect();
         for vk in keys{if !self.release_key(vk){ok=false;}}
         let btns:Vec<String>=self.held_buttons.iter().cloned().collect();
@@ -1369,7 +1515,7 @@ impl CommandExecutor {
         let(x0,y0)=(self.cur_x,self.cur_y);let(sx0,sy0)=self.frame_to_screen(x0,y0);let(sx1,sy1)=self.frame_to_screen(nx,ny);
         let dist_px=((sx1-sx0) as f64).hypot((sy1-sy0) as f64);
         if dist_px<2.0{return self.do_move_instant(nx,ny)}
-        let is_dragging=!self.held_buttons.is_empty();
+        let is_dragging=!self.held_buttons.is_empty() || self.ai_overlay_drag_active;
         let dur_sec=match explicit_speed{
             Some(spd) if !is_dragging&&spd>BALANCED_RATE_PT_PER_S=>0.0,
             Some(spd)=>(dist_px/spd.max(1.0)).clamp(0.016,1.20),
@@ -1468,6 +1614,9 @@ impl CommandExecutor {
         }
         self.cur_x=fx;self.cur_y=fy;
         if !self.actual_point_ok(&pin){self.sync_actual_frame();return Err(PointerFault::Failed("pointer_not_reached"))}
+        if self.ai_overlay_drag_active {
+            ui::overlay::overlay().update_ai_drag(sx, sy);
+        }
         self.mark_delivery();self.last_injected_screen_pos=Some((sx,sy,std::time::Instant::now()));Ok(())
     }
 
@@ -1488,6 +1637,43 @@ impl CommandExecutor {
 
     // Deliberately no automatic alternate input after OS rejection. Explicit window operations remain separate.
     
+
+    fn do_overlay_drag(&mut self, pts: &[(i32, i32)], speed: Option<f64>) -> MoveResult {
+        let first = pts[0];
+        self.do_move_with_speed(first.0, first.1, None)?;
+        let (sx0, sy0) = self.frame_to_screen(first.0, first.1);
+        if !ui::overlay::overlay().begin_ai_drag(sx0, sy0) {
+            return Err(PointerFault::Failed("target_changed_or_unavailable"));
+        }
+        self.ai_overlay_drag_active = true;
+        self.cancellable_sleep(16);
+        let mut result = Ok(());
+        let speed = Some(speed.unwrap_or(DEFAULT_GAME_DRAG_SPEED_PT_PER_S));
+        for &(x, y) in &pts[1..] {
+            if self.is_interrupted() {
+                result = Err(PointerFault::Partial("drag_cancelled_after_down"));
+                break;
+            }
+            match self.do_move_with_speed(x, y, speed) {
+                Ok(()) => {}
+                Err(PointerFault::Takeover) => {
+                    result = Err(PointerFault::Takeover);
+                    break;
+                }
+                Err(_) => {
+                    result = Err(PointerFault::Partial("drag_path_incomplete"));
+                    break;
+                }
+            }
+        }
+        self.cancellable_sleep(16);
+        if self.is_interrupted() {
+            result = Err(PointerFault::Partial("drag_cancelled_after_down"));
+        }
+        self.ai_overlay_drag_active = false;
+        ui::overlay::overlay().end_ai_drag();
+        result
+    }
 
     fn do_drag(&mut self,pts:&[(i32,i32)],button:&str,speed:Option<f64>)->MoveResult{
         let first=pts[0];let pin=self.commit_pin(first)?;

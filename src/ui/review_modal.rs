@@ -54,6 +54,34 @@ pub fn is_review_modal_hwnd(hwnd: win32::HWND) -> bool {
         .unwrap_or(false)
 }
 
+/// Tier 0 protection: returns `true` when `(sx, sy)` lies inside any open high-risk review modal.
+pub fn any_modal_contains_point(sx: i32, sy: i32) -> bool {
+    let hwnds: Vec<isize> = modal_map()
+        .lock()
+        .ok()
+        .map(|m| m.values().copied().collect())
+        .unwrap_or_default();
+    for raw in hwnds {
+        if raw == 0 {
+            continue;
+        }
+        let hw = raw as win32::HWND;
+        let mut r = win32::RECT::default();
+        unsafe {
+            if win32::IsWindowVisible(hw) != 0
+                && win32::GetWindowRect(hw, &mut r) != 0
+                && sx >= r.left
+                && sx < r.right
+                && sy >= r.top
+                && sy < r.bottom
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Closes a native review modal window by review ID (safe to call from any thread).
 pub fn dismiss_review_modal(review_id: &str) {
     if let Ok(mut m) = modal_map().lock() {
