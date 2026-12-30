@@ -2090,6 +2090,8 @@ pub async fn run_session(
                             "frames_sent": st.frames_sent,
                             "bytes_sent": st.bytes_sent,
                             "packets_sent": st.packets_sent,
+                            "video_bwe_kbps": rtc.video_bitrate_bps() / 1000,
+                            "dc_buffered_bytes": rtc.dc_buffered_bytes(),
                         }),
                     );
                 }
@@ -2153,10 +2155,12 @@ pub async fn run_session(
                             let mic_queued = mic
                                 .as_ref()
                                 .map(|m| m.observation_stats().capture_queued_frames);
+                            let bwe_kbps = rtc.video_bitrate_bps() / 1000;
+                            let dc_buf = rtc.dc_buffered_bytes();
                             logx::warn(
                                 "RTC",
                                 &format!(
-                                    "Server DataChannel silent for {}s (active_task={}, pending_user_s={:?}, pc_connected={}, dc_open={}, rtt_ms={:.1}, frames_sent={}, bytes_sent={}, rev={:?}, mic_queued={:?})",
+                                    "Server DataChannel silent for {}s (active_task={}, pending_user_s={:?}, pc_connected={}, dc_open={}, rtt_ms={:.1}, frames_sent={}, bytes_sent={}, bwe_kbps={}, dc_buf={}, rev={:?}, mic_queued={:?})",
                                     dc_silence_s,
                                     active_task_running,
                                     pending_user_s,
@@ -2165,6 +2169,8 @@ pub async fn run_session(
                                     st.rtt_ms,
                                     st.frames_sent,
                                     st.bytes_sent,
+                                    bwe_kbps,
+                                    dc_buf,
                                     mem_rev,
                                     mic_queued,
                                 ),
@@ -2181,6 +2187,8 @@ pub async fn run_session(
                                         "rtt_ms": st.rtt_ms,
                                         "frames_sent": st.frames_sent,
                                         "bytes_sent": st.bytes_sent,
+                                        "video_bwe_kbps": bwe_kbps,
+                                        "dc_buffered_bytes": dc_buf,
                                         "memory_revision": mem_rev,
                                         "mic_queued": mic_queued,
                                     }),

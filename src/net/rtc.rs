@@ -6,7 +6,7 @@ use libloading::{Library, Symbol};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -38,6 +38,8 @@ type FnVideo =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, i32, i32, bool);
 type FnSendV2 = unsafe extern "C" fn(*mut c_void, *const u8, usize, bool) -> bool;
 type FnTakeKeyframe = unsafe extern "C" fn(*mut c_void) -> bool;
+type FnVideoBitrate = unsafe extern "C" fn(*mut c_void) -> u32;
+type FnBufferedBytes = unsafe extern "C" fn(*mut c_void) -> u64;
 type FnAudioReady = unsafe extern "C" fn(*mut c_void) -> bool;
 type FnAudioV2 = unsafe extern "C" fn(*mut c_void, *const i16, usize) -> bool;
 type FnStatisticsV4 = unsafe extern "C" fn(*mut c_void, StatCb, *mut c_void);
@@ -211,6 +213,8 @@ pub struct DllRtcPeer {
     fn_video: FnVideo,
     fn_send_v2: FnSendV2,
     fn_take_keyframe: FnTakeKeyframe,
+    fn_video_bitrate: Option<FnVideoBitrate>,
+    fn_buffered_bytes: Option<FnBufferedBytes>,
     fn_audio_ready: FnAudioReady,
     fn_audio_v2: FnAudioV2,
     fn_statistics_v4: FnStatisticsV4,
@@ -244,6 +248,10 @@ impl DllRtcPeer {
             let fn_send_v2: FnSendV2 = *load_sym(&lib, b"skydive_rtc_send_v2\0")?;
             let fn_take_keyframe: FnTakeKeyframe =
                 *load_sym(&lib, b"skydive_rtc_take_keyframe_request\0")?;
+            let fn_video_bitrate: Option<FnVideoBitrate> =
+                load_sym(&lib, b"skydive_rtc_video_bitrate\0").ok().map(|s| *s);
+            let fn_buffered_bytes: Option<FnBufferedBytes> =
+                load_sym(&lib, b"skydive_rtc_buffered_bytes\0").ok().map(|s| *s);
             let fn_audio_ready: FnAudioReady = *load_sym(&lib, b"skydive_rtc_audio_ready\0")?;
             let fn_audio_v2: FnAudioV2 = *load_sym(&lib, b"skydive_rtc_audio_v2\0")?;
             let fn_statistics_v4: FnStatisticsV4 = *load_sym(&lib, b"skydive_rtc_statistics_v4\0")?;
@@ -292,6 +300,8 @@ impl DllRtcPeer {
                     fn_video,
                     fn_send_v2,
                     fn_take_keyframe,
+                    fn_video_bitrate,
+                    fn_buffered_bytes,
                     fn_audio_ready,
                     fn_audio_v2,
                     fn_statistics_v4,
@@ -352,6 +362,31 @@ impl DllRtcPeer {
     pub fn take_keyframe_request(&self) -> bool {
         let _g = self.call_lock.lock().unwrap();
         unsafe { (self.fn_take_keyframe)(self.handle) }
+    }
+
+    /// Queries WebRTC's live congestion-control target video bitrate (bps) from `SkydiveRTC.dll`.
+    /// Returns `0` when the DLL does not export the symbol or BWE has not produced an estimate yet.
+    pub fn video_bitrate_bps(&self) -> u32 {
+        let Some(f) = self.fn_video_bitrate else {
+            return 0;
+        };
+        let _g = self.call_lock.lock().unwrap();
+        if self.handle.is_null() {
+            return 0;
+        }
+        unsafe { f(self.handle) }
+    }
+
+    /// Queries currently queued SCTP DataChannel bytes from `SkydiveRTC.dll`.
+    pub fn dc_buffered_bytes(&self) -> u64 {
+        let Some(f) = self.fn_buffered_bytes else {
+            return 0;
+        };
+        let _g = self.call_lock.lock().unwrap();
+        if self.handle.is_null() {
+            return 0;
+        }
+        unsafe { f(self.handle) }
     }
 
     pub fn audio_ready(&self) -> bool {
@@ -439,6 +474,8 @@ impl RtcPeer{
     pub fn video_transport_stats(&self)->Option<opendive_rust_media_transport::compat_rtc::VideoTransportStats>{match self{Self::Dll(_)=>None,Self::Rust(p)=>Some(p.video_transport_stats())}}
     pub fn push_video_receipt(&self,hdr:&[u8],body:&[u8],w:i32,h:i32,key:bool,at:Instant)->Option<opendive_rust_media_transport::compat_rtc::VideoReceipt>{match self{Self::Dll(_)=>None,Self::Rust(p)=>p.push_video_checked(hdr,body,w,h,key,at).ok()}}
     pub fn take_keyframe_request(&self)->bool{match self{Self::Dll(p)=>p.take_keyframe_request(),Self::Rust(p)=>p.take_keyframe_request()}}
+    pub fn video_bitrate_bps(&self)->u32{match self{Self::Dll(p)=>p.video_bitrate_bps(),Self::Rust(_)=>0}}
+    pub fn dc_buffered_bytes(&self)->u64{match self{Self::Dll(p)=>p.dc_buffered_bytes(),Self::Rust(_)=>0}}
     pub fn audio_ready(&self)->bool{match self{Self::Dll(p)=>p.audio_ready(),Self::Rust(p)=>p.audio_ready()}}
     pub fn push_audio_pcm16_48k_mono(&self,s:&[i16])->bool{match self{Self::Dll(p)=>p.push_audio_pcm16_48k_mono(s),Self::Rust(p)=>p.push_audio_pcm16_48k_mono(s)}}
     pub fn send_json(&self,s:&str)->bool{match self{Self::Dll(p)=>p.send_json(s),Self::Rust(p)=>p.send_json(s)}}

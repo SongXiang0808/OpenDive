@@ -973,6 +973,38 @@ fn official_ffmpeg_gop(fps: u32) -> u32 {
     fps.clamp(1, 30)
 }
 
+const DLL_MF_DEFAULT_BPS: u32 = 950_000;
+const DLL_MF_MIN_BPS: u32 = 300_000;
+const DLL_MF_MAX_BPS: u32 = 1_350_000;
+
+/// Computes a smooth, congestion-safe target H.264 encoder bitrate (bps) from
+/// `SkydiveRTC.dll::skydive_rtc_video_bitrate()` while reserving 20% headroom for
+/// 48 kHz Opus voice and SCTP DataChannel control frames.
+pub fn compute_adaptive_dll_bitrate(bwe_bps: u32, current_bps: u32) -> u32 {
+    let cur = current_bps.clamp(DLL_MF_MIN_BPS, DLL_MF_MAX_BPS);
+    if bwe_bps == 0 {
+        return cur;
+    }
+    let desired = (((bwe_bps as u64).saturating_mul(80)) / 100)
+        .clamp(DLL_MF_MIN_BPS as u64, DLL_MF_MAX_BPS as u64) as u32;
+    let diff = desired.abs_diff(cur);
+    let threshold = (cur / 6).max(80_000);
+    // Drop quickly on congestion (`desired < cur`), ramp up conservatively (`desired > cur`).
+    if desired < cur && diff >= 60_000 {
+        desired
+    } else if diff >= threshold {
+        desired
+    } else {
+        cur
+    }
+}
+
+fn should_prefer_ffmpeg_for_dll() -> bool {
+    std::env::var("OPENDIVE_USE_FFMPEG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 pub struct CapturePipeline {
     stop_flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
@@ -1006,8 +1038,37 @@ impl CapturePipeline {
         authority:Option<Arc<FrameAuthority>>,
         roi:Option<Arc<RoiAuthority>>,
     ) -> Result<Self, String> {
-        // The tested Rust/relay backend uses in-process Media Foundation. All original legacy FFmpeg stays unchanged.
+        // The tested Rust/relay backend uses in-process Media Foundation.
         if rtc.is_rust(){return Self::start_mf(rtc,width,height,fps,src_origin_x,src_origin_y,src_w,src_h,target_hwnd,cursor_xy,force_keyframe,recorder,authority,roi);}
+        // For official SkydiveRTC.dll, prefer in-process single-slice Windows Media Foundation
+        // H.264 (matching official Skydive.exe): supports true on-demand PLI keyframes, an 8s GOP
+        // (eliminating 1s IDR microbursts & 50–75% RTX retransmission overhead), and live BWE
+        // bitrate adaptation via `skydive_rtc_video_bitrate()`. Falls back cleanly to FFmpeg if
+        // MF init fails or `OPENDIVE_USE_FFMPEG=1` is set.
+        if !should_prefer_ffmpeg_for_dll() {
+            match Self::start_mf_dll(
+                rtc.clone(),
+                width,
+                height,
+                fps,
+                src_origin_x,
+                src_origin_y,
+                src_w,
+                src_h,
+                target_hwnd,
+                cursor_xy.clone(),
+                force_keyframe.clone(),
+                recorder.clone(),
+            ) {
+                Ok(pipe) => return Ok(pipe),
+                Err(e) => {
+                    logx::warn(
+                        "VIDEO",
+                        &format!("In-process MF H.264 unavailable ({}); falling back to FFmpeg", e),
+                    );
+                }
+            }
+        }
         let ffmpeg = find_ffmpeg()?;
         logx::info(
             "VIDEO",
@@ -1077,11 +1138,11 @@ impl CapturePipeline {
                 "-preset",
                 "superfast",
                 "-crf",
-                "25",
+                "26",
                 "-maxrate",
-                "1800k",
+                "1150k",
                 "-bufsize",
-                "2400k",
+                "1500k",
                 "-x264-params",
                 "threads=1:aud=1:slices=1:repeat-headers=1:annexb=1:rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=0",
                 "-flush_packets",
@@ -1338,6 +1399,303 @@ impl CapturePipeline {
             fence,
             last_frame,
             failure: Arc::new(Mutex::new(None)),
+            width,
+            height,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_mf_dll(
+        rtc: Arc<RtcPeer>,
+        width: i32,
+        height: i32,
+        fps: u32,
+        src_origin_x: i32,
+        src_origin_y: i32,
+        src_w: i32,
+        src_h: i32,
+        target_hwnd: Option<win32::HWND>,
+        cursor_xy: Option<(Arc<AtomicI32>, Arc<AtomicI32>)>,
+        force_keyframe: Arc<AtomicBool>,
+        recorder: Option<Arc<SessionRecorder>>,
+    ) -> Result<Self, String> {
+        if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+            return Err("mf_dll_dimensions".to_string());
+        }
+        let gop_frames = fps.max(1).saturating_mul(8).clamp(16, 120);
+        let initial_bps = DLL_MF_DEFAULT_BPS;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let frames_pushed = Arc::new(AtomicU64::new(0));
+        let keyframes_pushed = Arc::new(AtomicU64::new(0));
+        let pli_requests = Arc::new(AtomicU64::new(0));
+        let fence = FrameFence::new();
+        let last_frame: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let stop = stop_flag.clone();
+        let fp = frames_pushed.clone();
+        let kp = keyframes_pushed.clone();
+        let pr = pli_requests.clone();
+        let fence_cap = fence.clone();
+        let last = last_frame.clone();
+        let failed = failure.clone();
+        let hwnd_addr = target_hwnd.map(|h| h as usize);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let t_cap = thread::spawn(move || {
+            let mut cur_bps = initial_bps;
+            let mut enc = match opendive_mf_h264_review::Encoder::new_with_bitrate_and_gop(
+                width as usize,
+                height as usize,
+                fps.max(1),
+                cur_bps,
+                gop_frames,
+            ) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("mf_dll_encoder_init:{}", e)));
+                    return;
+                }
+            };
+            let mut capturer = match Capturer::new(
+                src_origin_x,
+                src_origin_y,
+                src_w,
+                src_h,
+                width,
+                height,
+                hwnd_addr.map(|h| h as win32::HWND),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("mf_dll_capturer_init:{}", e)));
+                    return;
+                }
+            };
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
+
+            rtc.configure_video(width, height);
+            logx::info(
+                "VIDEO",
+                &format!(
+                    "Starting {}x{}@{}fps in-process MF H.264 stream (src {}x{}, mode={}, init={}kbps, gop={}f)",
+                    width,
+                    height,
+                    fps,
+                    src_w,
+                    src_h,
+                    if hwnd_addr.is_some() { "PrintWindow" } else { "Desktop" },
+                    cur_bps / 1000,
+                    gop_frames
+                ),
+            );
+
+            let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+            let mut first = true;
+            let mut force_next_idr = true;
+            let mut seq: u64 = 0;
+            let mut last_bwe_check = Instant::now();
+            let mut last_telemetry = Instant::now();
+            let mut telemetry_bytes: u64 = 0;
+            let mut telemetry_frames: u64 = 0;
+
+            while !stop.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                let cap_ntp = now_ntp_ms();
+
+                // Adapt H.264 encoder target bitrate smoothly to WebRTC BWE feedback (`skydive_rtc_video_bitrate`).
+                if last_bwe_check.elapsed() >= Duration::from_millis(1500) {
+                    last_bwe_check = Instant::now();
+                    let bwe = rtc.video_bitrate_bps();
+                    let next_bps = compute_adaptive_dll_bitrate(bwe, cur_bps);
+                    if next_bps != cur_bps {
+                        if enc.set_bitrate(next_bps).is_ok() {
+                            cur_bps = next_bps;
+                            logx::info(
+                                "VIDEO",
+                                &format!(
+                                    "Adaptive MF H.264 bitrate -> {} kbps (bwe={} kbps)",
+                                    cur_bps / 1000,
+                                    bwe / 1000
+                                ),
+                            );
+                        } else if let Ok(rebuilt) =
+                            opendive_mf_h264_review::Encoder::new_with_bitrate_and_gop(
+                                width as usize,
+                                height as usize,
+                                fps.max(1),
+                                next_bps,
+                                gop_frames,
+                            )
+                        {
+                            enc = rebuilt;
+                            cur_bps = next_bps;
+                            force_next_idr = true;
+                            logx::info(
+                                "VIDEO",
+                                &format!(
+                                    "Adaptive MF H.264 encoder rebuilt -> {} kbps (bwe={} kbps)",
+                                    cur_bps / 1000,
+                                    bwe / 1000
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                let cxy = cursor_xy
+                    .as_ref()
+                    .map(|(ax, ay)| (ax.load(Ordering::Relaxed), ay.load(Ordering::Relaxed)));
+                match capturer.grab_bgr24(cxy) {
+                    Ok((bgr, cap_cursor)) => {
+                        if first {
+                            first = false;
+                            let sample_sum: u64 = bgr.iter().step_by(997).map(|&b| b as u64).sum();
+                            let sample_cnt = (bgr.len() / 997).max(1) as u64;
+                            logx::info(
+                                "VIDEO",
+                                &format!(
+                                    "First live MF frame captured ({} B, mean={:.1})",
+                                    bgr.len(),
+                                    sample_sum as f64 / sample_cnt as f64
+                                ),
+                            );
+                        }
+                        let frame_arc = Arc::new(bgr.to_vec());
+                        if let Ok(mut g) = last.lock() {
+                            *g = Some(Arc::clone(&frame_arc));
+                        }
+                        seq += 1;
+                        let _ = fence_cap.notify_captured_frame(
+                            seq,
+                            cap_ntp,
+                            t0,
+                            Arc::clone(&frame_arc),
+                            width as usize,
+                            height as usize,
+                            cap_cursor,
+                        );
+
+                        let pli = rtc.take_keyframe_request();
+                        if pli {
+                            pr.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let want_idr = force_next_idr
+                            || pli
+                            || force_keyframe.swap(false, Ordering::AcqRel);
+                        match enc.encode(bgr, want_idr) {
+                            Ok(au) => {
+                                force_next_idr = false;
+                                let (hdr, body, is_idr) = split_sps_pps_and_slice(&au.annexb);
+                                if !body.is_empty() {
+                                    rtc.push_video(&hdr, &body, width, height, is_idr);
+                                    let push_inst = Instant::now();
+                                    fence_cap.notify_pushed_frame(
+                                        seq,
+                                        cap_ntp,
+                                        t0,
+                                        push_inst,
+                                        Some(frame_arc),
+                                        width as usize,
+                                        height as usize,
+                                        cap_cursor,
+                                    );
+                                    if let Some(ref rec) = recorder {
+                                        rec.record_video_au(&hdr, &body, width, height, is_idr, false);
+                                    }
+                                    fp.fetch_add(1, Ordering::Relaxed);
+                                    if is_idr {
+                                        kp.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    telemetry_bytes = telemetry_bytes
+                                        .saturating_add((hdr.len() + body.len()) as u64);
+                                    telemetry_frames = telemetry_frames.saturating_add(1);
+                                }
+                            }
+                            Err(e) => {
+                                logx::warn("VIDEO", &format!("MF encode frame failed: {}", e));
+                                // Recover transparently by recreating MFT once; only fail hard if rebuild fails.
+                                match opendive_mf_h264_review::Encoder::new_with_bitrate_and_gop(
+                                    width as usize,
+                                    height as usize,
+                                    fps.max(1),
+                                    cur_bps,
+                                    gop_frames,
+                                ) {
+                                    Ok(rebuilt) => {
+                                        enc = rebuilt;
+                                        force_next_idr = true;
+                                    }
+                                    Err(e2) => {
+                                        if let Ok(mut g) = failed.lock() {
+                                            *g = Some(format!("mf_dll_encode_fatal:{}", e2));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        logx::warn("VIDEO", &format!("Capture frame failed: {}", e));
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+
+                if last_telemetry.elapsed() >= Duration::from_secs(30) {
+                    let dt = last_telemetry.elapsed().as_secs_f64().max(0.1);
+                    let out_kbps = ((telemetry_bytes as f64) * 8.0 / (dt * 1000.0)).round() as u64;
+                    let bwe_kbps = rtc.video_bitrate_bps() / 1000;
+                    logx::info(
+                        "VIDEO",
+                        &format!(
+                            "MF H.264 30s: fps={:.1} out={}kbps target={}kbps bwe={}kbps kf={} pli={}",
+                            telemetry_frames as f64 / dt,
+                            out_kbps,
+                            cur_bps / 1000,
+                            bwe_kbps,
+                            kp.load(Ordering::Relaxed),
+                            pr.load(Ordering::Relaxed),
+                        ),
+                    );
+                    last_telemetry = Instant::now();
+                    telemetry_bytes = 0;
+                    telemetry_frames = 0;
+                }
+
+                let elapsed = t0.elapsed();
+                if elapsed < period {
+                    fence_cap.wait_next_tick(period - elapsed);
+                }
+            }
+        });
+
+        match init_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = t_cap.join();
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                fence.notify_stop();
+                return Err("mf_dll_init_timeout".to_string());
+            }
+        }
+
+        Ok(Self {
+            stop_flag,
+            child: Arc::new(Mutex::new(None)),
+            t_cap: Some(t_cap),
+            t_read: None,
+            frames_pushed,
+            keyframes_pushed,
+            pli_requests,
+            fence,
+            last_frame,
+            failure,
             width,
             height,
         })
@@ -1875,6 +2233,19 @@ mod tests {
         assert_eq!(official_ffmpeg_gop(8), 8);
         assert_eq!(official_ffmpeg_gop(15), 15);
         assert_eq!(official_ffmpeg_gop(60), 30);
+    }
+
+    #[test]
+    fn test_adaptive_dll_bitrate_bounds_and_congestion_response() {
+        // BWE=0 keeps current target unchanged
+        assert_eq!(compute_adaptive_dll_bitrate(0, 950_000), 950_000);
+        // Severe congestion drops quickly to 80% of BWE (floored at 300 kbps)
+        assert_eq!(compute_adaptive_dll_bitrate(500_000, 950_000), 400_000);
+        assert_eq!(compute_adaptive_dll_bitrate(150_000, 950_000), 300_000);
+        // High BWE caps safely at 1,350 kbps (never explodes to 4–5 Mbps)
+        assert_eq!(compute_adaptive_dll_bitrate(5_000_000, 950_000), 1_350_000);
+        // Small upward jitter within hysteresis threshold does not thrash encoder
+        assert_eq!(compute_adaptive_dll_bitrate(1_250_000, 950_000), 950_000);
     }
 }
 

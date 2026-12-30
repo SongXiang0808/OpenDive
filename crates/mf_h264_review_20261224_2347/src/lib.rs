@@ -14,12 +14,15 @@ fn ui4(v:u32)->VARIANT {let mut x=VARIANT::default();unsafe{let a=&mut x.Anonymo
 fn vbool()->VARIANT {let mut x=VARIANT::default();unsafe{let a=&mut x.Anonymous.Anonymous;a.vt=VT_BOOL;a.Anonymous.boolVal=VARIANT_TRUE;}x}
 pub fn bgr_nv12(bgr:&[u8],w:usize,h:usize,dst:&mut[u8])->R<()> {
     let n=w.checked_mul(h).ok_or("frame_extent")?;
-    if w<2||h<2||w%2!=0||h%2!=0||bgr.len()!=n*3||dst.len()!=n*3/2{return Err("frame_shape".into())}
-    let ch=|p:usize|{let b=bgr[p*3] as i32;let g=bgr[p*3+1] as i32;let r=bgr[p*3+2] as i32;(r,g,b)};
+    let tight_stride=w.checked_mul(3).ok_or("frame_extent")?;
+    let padded_stride=tight_stride.div_ceil(4)*4;
+    if w<2||h<2||w%2!=0||h%2!=0||dst.len()!=n*3/2{return Err("frame_shape".into())}
+    let stride=if bgr.len()==tight_stride*h{tight_stride}else if bgr.len()==padded_stride*h{padded_stride}else{return Err("frame_shape".into())};
+    let ch=|x:usize,y:usize|{let off=y*stride+x*3;let b=bgr[off] as i32;let g=bgr[off+1] as i32;let r=bgr[off+2] as i32;(r,g,b)};
     let clamp=|x:i32|x.clamp(0,255) as u8;
     for y in (0..h).step_by(2){for x in (0..w).step_by(2){
-        let i=y*w+x;let mut rr=0;let mut gg=0;let mut bb=0;
-        for p in [i,i+1,i+w,i+w+1]{let(r,g,b)=ch(p);rr+=r;gg+=g;bb+=b;dst[p]=clamp(((66*r+129*g+25*b+128)>>8)+16);}
+        let mut rr=0;let mut gg=0;let mut bb=0;
+        for (px,py) in [(x,y),(x+1,y),(x,y+1),(x+1,y+1)]{let(r,g,b)=ch(px,py);rr+=r;gg+=g;bb+=b;dst[py*w+px]=clamp(((66*r+129*g+25*b+128)>>8)+16);}
         let r=(rr+2)/4;let g=(gg+2)/4;let b=(bb+2)/4;let uv=n+(y/2)*w+x;
         dst[uv]=clamp(((-38*r-74*g+112*b+128)>>8)+128);
         dst[uv+1]=clamp(((112*r-94*g-18*b+128)>>8)+128);
@@ -32,6 +35,9 @@ impl Encoder {
     pub fn default_bitrate(w:usize,h:usize,fps:u32)->u32{((w.saturating_mul(h).saturating_mul(fps as usize).saturating_mul(20)/100).clamp(800_000,4_000_000)) as u32}
     pub fn new(w:usize,h:usize,fps:u32)->R<Self>{Self::new_with_bitrate(w,h,fps,Self::default_bitrate(w,h,fps))}
     pub fn new_with_bitrate(w:usize,h:usize,fps:u32,bitrate:u32)->R<Self>{
+        Self::new_with_bitrate_and_gop(w,h,fps,bitrate,(fps*2).clamp(4,30))
+    }
+    pub fn new_with_bitrate_and_gop(w:usize,h:usize,fps:u32,bitrate:u32,gop_frames:u32)->R<Self>{
         if !(200_000..=4_000_000).contains(&bitrate){return Err("encoder_bitrate_bound".into())}
         if w<16||h<16||w>1920||h>1080||w%2!=0||h%2!=0||!(1..=30).contains(&fps){return Err("encoder_shape".into())}
         let runtime=Runtime::new()?;
@@ -40,7 +46,8 @@ impl Encoder {
             let codec:ICodecAPI=m.cast().at("codec_interface")?;
             codec.SetValue(&CODECAPI_AVLowLatencyMode,&vbool()).at("codec_low_latency")?;
             codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount,&ui4(0)).at("codec_no_bframes")?;
-            codec.SetValue(&CODECAPI_AVEncMPVGOPSize,&ui4((fps*2).clamp(4,30))).at("codec_gop")?;
+            codec.SetValue(&CODECAPI_AVEncMPVGOPSize,&ui4(gop_frames.clamp(4,300))).at("codec_gop")?;
+            let _=codec.SetValue(&CODECAPI_AVEncNumWorkerThreads,&ui4(1));
             let media=|sub:&GUID|->R<IMFMediaType>{
                 let t=MFCreateMediaType().at("media_type")?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video).at("media_major")?;
@@ -68,6 +75,10 @@ impl Encoder {
             m.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0).at("start_stream")?;
             Ok(Self{mft:m,codec,info,w,h,fps,frame:0,header,nv12:vec![0;w*h*3/2],_runtime:runtime})
         }
+    }
+    pub fn set_bitrate(&mut self,bitrate:u32)->R<()>{
+        if !(200_000..=4_000_000).contains(&bitrate){return Err("encoder_bitrate_bound".into())}
+        unsafe{self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate,&ui4(bitrate)).at("codec_set_bitrate")}
     }
     pub fn encode(&mut self,bgr:&[u8],force:bool)->R<Frame>{
         bgr_nv12(bgr,self.w,self.h,&mut self.nv12)?;
@@ -105,4 +116,25 @@ impl Encoder {
     }
 }
 impl Drop for Encoder{fn drop(&mut self){unsafe{let _=self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0);let _=self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);}}}
-#[cfg(test)] mod test{use super::*;#[test] fn black_white(){let mut out=[0;6];bgr_nv12(&[0;12],2,2,&mut out).unwrap();assert_eq!(out,[16,16,16,16,128,128]);bgr_nv12(&[255;12],2,2,&mut out).unwrap();assert_eq!(out,[235,235,235,235,128,128]);}}
+#[cfg(test)] mod test{use super::*;
+#[test] fn black_white(){let mut out=[0;6];bgr_nv12(&[0;12],2,2,&mut out).unwrap();assert_eq!(out,[16,16,16,16,128,128]);bgr_nv12(&[255;12],2,2,&mut out).unwrap();assert_eq!(out,[235,235,235,235,128,128]);}
+#[test] fn encode_720p_adaptive_bitrate_and_forced_pli(){
+    let mut enc=Encoder::new_with_bitrate_and_gop(1280,720,8,900_000,64).unwrap();
+    let mut bgr=vec![40u8;1280*720*3];
+    for y in 0..720{for x in 0..1280{let o=(y*1280+x)*3;bgr[o]=(x%251) as u8;bgr[o+1]=(y%251) as u8;bgr[o+2]=((x+y)%251) as u8;}}
+    let t0=std::time::Instant::now();
+    let f0=enc.encode(&bgr,true).unwrap();
+    assert!(f0.key);
+    let nt0=nal_types(&f0.annexb);
+    let nt1=nal_types(&f1.annexb);
+    assert!(nt0.contains(&7)&&nt0.contains(&8)&&nt0.contains(&5));
+    assert_eq!(nt0.iter().filter(|&&t|t==5).count(),1,"IDR must be single-slice");
+    assert_eq!(nt1.iter().filter(|&&t|t==1).count(),1,"P-frame must be single-slice");
+    assert!(!f1.key);
+    assert!(f1.annexb.len()<f0.annexb.len());
+    let live_rc=enc.set_bitrate(450_000);
+    let f2=enc.encode(&bgr,false).unwrap();
+    let f3=enc.encode(&bgr,true).unwrap();
+    assert!(f3.key);
+    println!("MF 720p: idr={}B p1={}B p2={}B pli_idr={}B live_bitrate_ok={} 4frames_ms={} nt0={:?} nt1={:?}",f0.annexb.len(),f1.annexb.len(),f2.annexb.len(),f3.annexb.len(),live_rc.is_ok(),t0.elapsed().as_millis(),nt0,nt1);
+}}
