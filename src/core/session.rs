@@ -338,8 +338,12 @@ fn dispatch_memory_result(
         logx::info(
             "MEM",
             &format!(
-                "Sent history page (binary_chunks={}, json_chunks={}, ok={})",
-                binary_chunks, json_chunks, all_ok
+                "Sent history page (rev={}, page={}, binary_chunks={}, json_chunks={}, ok={})",
+                res.page_rev.unwrap_or(0),
+                res.page_index.unwrap_or(0),
+                binary_chunks,
+                json_chunks,
+                all_ok
             ),
         );
     }

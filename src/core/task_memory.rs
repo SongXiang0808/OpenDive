@@ -63,6 +63,8 @@ pub struct MemoryHandleResult {
     pub outbound: Vec<MemoryOutbound>,
     pub committed_revision: Option<u64>,
     pub sent_history_page: bool,
+    pub page_rev: Option<u64>,
+    pub page_index: Option<u64>,
     pub deferred_initial_page: bool,
     pub task_deltas: Vec<TaskMirrorDelta>,
 }
@@ -173,6 +175,17 @@ pub struct TaskMemorySession {
     origin: Arc<Archive>,
     pinned_history: Option<Arc<Archive>>,
     page_time: u64,
+    /// Tracks whether fast page-cache atomic writes have happened since the last durable fsync.
+    needs_durable_sync: bool,
+}
+
+impl Drop for TaskMemorySession {
+    fn drop(&mut self) {
+        if self.needs_durable_sync {
+            let _ = save_archive_atomic(&self.path, &self.archive, true);
+            self.needs_durable_sync = false;
+        }
+    }
 }
 
 impl Archive {
@@ -218,7 +231,7 @@ impl Archive {
         Ok(snap)
     }
 
-    fn mutate(&mut self, u: &Value) -> Result<Vec<TaskMirrorDelta>, String> {
+    fn mutate(&mut self, u: &Value) -> Result<(Vec<TaskMirrorDelta>, bool), String> {
         let base_rev = req_u64(u, "base_revision")?;
         if base_rev != self.revision {
             return Err(format!(
@@ -247,11 +260,13 @@ impl Archive {
         }
 
         let mut deltas = Vec::new();
+        let mut snapshot_changed = false;
         for id in opt_list(u, "delete_task_ids")? {
             let tid = id
                 .as_u64()
                 .ok_or_else(|| "Invalid delete_task_ids entry".to_string())?;
             self.tasks.remove(&tid);
+            snapshot_changed = true;
             deltas.push(TaskMirrorDelta {
                 id: tid,
                 title: None,
@@ -266,14 +281,22 @@ impl Archive {
                 .ok_or_else(|| "Task ID overflow".to_string())?;
             self.next_task_id = self.next_task_id.max(next_id);
             self.tasks.insert(tid, t.clone());
+            snapshot_changed = true;
+            let label = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    t.get("request")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(String::from);
             deltas.push(TaskMirrorDelta {
                 id: tid,
-                title: t
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from),
+                title: label,
                 state: t
                     .get("state")
                     .and_then(|v| v.as_str())
@@ -296,10 +319,12 @@ impl Archive {
                 .as_str()
                 .ok_or_else(|| "Invalid delete_file_ids entry".to_string())?;
             self.files.remove(fid);
+            snapshot_changed = true;
         }
         for entry in opt_list(u, "upsert_files")? {
             let fid = req_str(entry, "id")?;
             self.files.insert(fid.to_owned(), entry.clone());
+            snapshot_changed = true;
         }
         for id in opt_list(u, "delete_item_ids")? {
             let iid = id
@@ -330,7 +355,7 @@ impl Archive {
             .revision
             .checked_add(1)
             .ok_or_else(|| "Revision overflow".to_string())?;
-        Ok(deltas)
+        Ok((deltas, snapshot_changed))
     }
 }
 
@@ -357,9 +382,12 @@ impl TaskMemorySession {
         }
 
         let mut archive = read_archive(&path)?;
-        // Once all tasks finish, start a fresh history stream while keeping the archive
-        // revision, tasks, files, items, and next_task_id for cross-session recall!
-        if archive.revision > 0 && !archive.has_pending_task() {
+        // Always open a fresh history stream (`resume: false`, new `history.id`) for a new
+        // WebRTC connection while preserving `revision`, `next_task_id`, `tasks` (including
+        // queued/paused work), `files`, `items`, and `last_update_id` in `state_snapshot`.
+        // Reusing an old `history.id` with `resume: true` across separate connections causes
+        // OpenAI's Skydive server to stall silently after page 0 (verified in live sessions).
+        if archive.revision > 0 {
             archive.id = Uuid::new_v4().to_string();
             archive.last_item_sequence = None;
         }
@@ -378,6 +406,7 @@ impl TaskMemorySession {
             draft: None,
             pinned_history: None,
             page_time: now_unix_secs(),
+            needs_durable_sync: false,
         })
     }
 
@@ -391,7 +420,12 @@ impl TaskMemorySession {
     }
 
     pub fn is_resuming(&self) -> bool {
-        self.archive.revision > 0 && self.archive.has_pending_task()
+        false
+    }
+
+    #[allow(dead_code)]
+    pub fn has_pending_task(&self) -> bool {
+        self.archive.has_pending_task()
     }
 
     pub fn task_count(&self) -> usize {
@@ -527,10 +561,12 @@ impl TaskMemorySession {
                         ..Default::default()
                     });
                 }
-                let frames = self.build_history_page(event)?;
+                let (frames, page_rev, page_idx) = self.build_history_page(event)?;
                 return Ok(MemoryHandleResult {
                     outbound: frames,
                     sent_history_page: true,
+                    page_rev: Some(page_rev),
+                    page_index: Some(page_idx),
                     ..Default::default()
                 });
             }
@@ -555,13 +591,17 @@ impl TaskMemorySession {
             outbound: vec![MemoryOutbound::Json(ack)],
             committed_revision: Some(rev),
             sent_history_page: false,
+            page_rev: None,
+            page_index: None,
             deferred_initial_page: false,
             task_deltas: deltas,
         };
         if let Some(req) = self.pending_request.take() {
-            let frames = self.build_history_page(&req)?;
+            let (frames, page_rev, page_idx) = self.build_history_page(&req)?;
             if !frames.is_empty() {
                 res.sent_history_page = true;
+                res.page_rev = Some(page_rev);
+                res.page_index = Some(page_idx);
                 res.outbound.extend(frames);
             }
         }
@@ -572,9 +612,11 @@ impl TaskMemorySession {
     pub fn flush_initial_page(&mut self) -> Result<MemoryHandleResult, String> {
         match self.pending_request.take() {
             Some(req) => {
-                let frames = self.build_history_page(&req)?;
+                let (frames, page_rev, page_idx) = self.build_history_page(&req)?;
                 Ok(MemoryHandleResult {
                     sent_history_page: !frames.is_empty(),
+                    page_rev: Some(page_rev),
+                    page_index: Some(page_idx),
                     outbound: frames,
                     ..Default::default()
                 })
@@ -598,7 +640,7 @@ impl TaskMemorySession {
             (old.revision, Vec::new())
         } else {
             let mut next = self.archive.clone();
-            let deltas = next.mutate(u)?;
+            let (deltas, snapshot_changed) = next.mutate(u)?;
             next.recent.push_back(Commit {
                 id: id.to_owned(),
                 revision: next.revision,
@@ -607,9 +649,16 @@ impl TaskMemorySession {
             while next.recent.len() > MAX_RECENT_COMMITS {
                 next.recent.pop_front();
             }
-            next.snapshot()?;
-            save_archive_atomic(&self.path, &next)?;
+            if snapshot_changed {
+                next.snapshot()?;
+            }
+            // High-frequency item-only reasoning updates (~3/s) use atomic page-cache replacement
+            // to avoid stalling the DataChannel event loop with repeated physical disk fsyncs;
+            // task/file updates and session Drop always perform a durable fsync.
+            let durable = snapshot_changed || next.revision == 1;
+            save_archive_atomic(&self.path, &next, durable)?;
             self.archive = next;
+            self.needs_durable_sync = !durable;
             (self.archive.revision, deltas)
         };
 
@@ -678,7 +727,7 @@ impl TaskMemorySession {
         Ok(Some(update.clone()))
     }
 
-    fn build_history_page(&mut self, req: &Value) -> Result<Vec<MemoryOutbound>, String> {
+    fn build_history_page(&mut self, req: &Value) -> Result<(Vec<MemoryOutbound>, u64, u64), String> {
         let rev = req_u64(req, "origin_revision")?;
         let page = req_u64(req, "page_index")?;
         if page > (MAX_ITEMS / PAGE_ITEMS) as u64 {
@@ -751,7 +800,7 @@ impl TaskMemorySession {
                 return Err(format!("Unsupported task history stream: {}", other));
             }
         }
-        Ok(out)
+        Ok((out, rev, page))
     }
 }
 
@@ -852,7 +901,7 @@ fn read_archive(path: &Path) -> Result<Archive, String> {
 }
 
 #[cfg(windows)]
-fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+fn atomic_replace_file(tmp: &Path, dst: &Path, durable: bool) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -874,13 +923,12 @@ fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
     };
     let w_src = to_wide(tmp);
     let w_dst = to_wide(dst);
-    let ok = unsafe {
-        MoveFileExW(
-            w_src.as_ptr(),
-            w_dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let flags = if durable {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
     };
+    let ok = unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), flags) };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
         let _ = fs::remove_file(tmp);
@@ -890,14 +938,14 @@ fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+fn atomic_replace_file(tmp: &Path, dst: &Path, _durable: bool) -> Result<(), String> {
     fs::rename(tmp, dst).map_err(|e| {
         let _ = fs::remove_file(tmp);
         format!("Failed replacing archive: {}", e)
     })
 }
 
-fn save_archive_atomic(path: &Path, next: &Archive) -> Result<(), String> {
+fn save_archive_atomic(path: &Path, next: &Archive, durable: bool) -> Result<(), String> {
     let bytes = serde_json::to_vec(next)
         .map_err(|e| format!("Failed serializing archive: {}", e))?;
     if bytes.len() > MAX_STORE_BYTES {
@@ -922,10 +970,12 @@ fn save_archive_atomic(path: &Path, next: &Archive) -> Result<(), String> {
             .map_err(|e| format!("Failed creating temp archive: {}", e))?;
         f.write_all(&bytes)
             .map_err(|e| format!("Failed writing temp archive: {}", e))?;
-        f.sync_all()
-            .map_err(|e| format!("Failed syncing temp archive: {}", e))?;
+        if durable {
+            f.sync_all()
+                .map_err(|e| format!("Failed syncing temp archive: {}", e))?;
+        }
     }
-    atomic_replace_file(&tmp_path, path)
+    atomic_replace_file(&tmp_path, path, durable)
 }
 
 fn is_expired(item: &Value, at: u64) -> bool {
@@ -1274,21 +1324,39 @@ mod tests {
         let orig_history_id = sess.history_id().to_string();
         drop(sess);
 
-        // Reconnect while task 7 is still active -> resume=true, same history ID
+        // Reconnect while task 7 is still active/queued -> ALWAYS open fresh history stream
+        // (`resume=false`, new `history.id`) while preserving full tasks/files/revision snapshot
+        // so OpenAI's server never hangs waiting for an expired server-side stream!
         let mut sess2 = TaskMemorySession::open(&dir, &key).unwrap();
         let mut offer2 = json!({});
         sess2.extend_offer(&mut offer2).unwrap();
-        assert_eq!(offer2["history"]["id"], orig_history_id);
+        assert_ne!(offer2["history"]["id"], orig_history_id);
         assert_eq!(offer2["history"]["number"], 2);
-        assert_eq!(offer2["history"]["resume"], true);
+        assert_eq!(offer2["history"]["resume"], false);
+        assert!(offer2["history"].get("last_item_sequence").is_none());
+        assert!(sess2.has_pending_task());
         assert_eq!(offer2["state_snapshot"]["revision"], 1);
         assert_eq!(offer2["state_snapshot"]["last_update_id"], "upd_1");
         assert_eq!(offer2["state_snapshot"]["next_task_id"], 8);
+        assert_eq!(offer2["state_snapshot"]["tasks"][0]["id"], 7);
         assert!(!offer2.to_string().contains("sealed"));
 
         let res2 = sess2.handle_event(&history_req(1, 0, "gzip-binary-v1")).unwrap();
         let page2 = unpack_binary_pages(&res2.outbound, 1, 0);
         assert_eq!(page2[0]["id"], "2");
+
+        // Task delta falls back to `request` when `title` is empty
+        let req_fallback = sess2
+            .handle_event(&json!({
+                "type": "memory.update",
+                "update": {
+                    "base_revision": 1,
+                    "update_id": "upd_2",
+                    "upsert_tasks": [{"id": 8, "title": "", "request": "检查网络规则", "state": "queued"}]
+                }
+            }))
+            .unwrap();
+        assert_eq!(req_fallback.task_deltas[0].title.as_deref(), Some("检查网络规则"));
         let _ = fs::remove_dir_all(dir);
     }
 
