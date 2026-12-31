@@ -982,28 +982,87 @@ impl D2dSurface {
             let is_closed_loop = progress >= 0.999
                 && n >= 4
                 && (clipped[0].0 - clipped[n - 1].0).hypot(clipped[0].1 - clipped[n - 1].1) <= 16.0;
-            // Catmull-Rom to Cubic Bezier conversion (wraps tangents seamlessly on closed loops)
+            // Centripetal Catmull-Rom (alpha = 0.5) to Cubic Bezier conversion:
+            // eliminates overshoot/hooks on unequal chord lengths (e.g. curved arrow shafts)
+            // while preserving crisp corners (rect corners, V-arrowheads) when turn angle > ~70°.
+            const SHARP_CORNER_DOT: f32 = 0.35;
             for i in 0..(n - 1) {
-                let p0 = if i == 0 && is_closed_loop {
-                    clipped[n - 2]
-                } else {
-                    clipped[i.saturating_sub(1)]
-                };
                 let p1 = clipped[i];
                 let p2 = clipped[i + 1];
-                let p3 = if i + 2 >= n && is_closed_loop {
-                    clipped[1]
+                let d12 = (p2.0 - p1.0).hypot(p2.1 - p1.1).max(1e-3);
+                let dt12 = d12.sqrt();
+                let u1 = ((p2.0 - p1.0) / d12, (p2.1 - p1.1) / d12);
+
+                let prev_opt = if i > 0 {
+                    Some(clipped[i - 1])
+                } else if is_closed_loop {
+                    Some(clipped[n - 2])
                 } else {
-                    clipped[(i + 2).min(n - 1)]
+                    None
                 };
-                let c1 = Point2F {
-                    x: p1.0 + (p2.0 - p0.0) / 6.0,
-                    y: p1.1 + (p2.1 - p0.1) / 6.0,
+                let c1 = if let Some(p0) = prev_opt {
+                    let d01 = (p1.0 - p0.0).hypot(p1.1 - p0.1).max(1e-3);
+                    let u0 = ((p1.0 - p0.0) / d01, (p1.1 - p0.1) / d01);
+                    if u0.0 * u1.0 + u0.1 * u1.1 < SHARP_CORNER_DOT {
+                        Point2F {
+                            x: p1.0 + (p2.0 - p1.0) / 3.0,
+                            y: p1.1 + (p2.1 - p1.1) / 3.0,
+                        }
+                    } else {
+                        let dt01 = d01.sqrt();
+                        let tx = ((p1.0 - p0.0) / dt01 - (p2.0 - p0.0) / (dt01 + dt12)
+                            + (p2.0 - p1.0) / dt12)
+                            * dt12;
+                        let ty = ((p1.1 - p0.1) / dt01 - (p2.1 - p0.1) / (dt01 + dt12)
+                            + (p2.1 - p1.1) / dt12)
+                            * dt12;
+                        Point2F {
+                            x: p1.0 + tx / 3.0,
+                            y: p1.1 + ty / 3.0,
+                        }
+                    }
+                } else {
+                    Point2F {
+                        x: p1.0 + (p2.0 - p1.0) / 3.0,
+                        y: p1.1 + (p2.1 - p1.1) / 3.0,
+                    }
                 };
-                let c2 = Point2F {
-                    x: p2.0 - (p3.0 - p1.0) / 6.0,
-                    y: p2.1 - (p3.1 - p1.1) / 6.0,
+
+                let next_opt = if i + 2 < n {
+                    Some(clipped[i + 2])
+                } else if is_closed_loop {
+                    Some(clipped[1])
+                } else {
+                    None
                 };
+                let c2 = if let Some(p3) = next_opt {
+                    let d23 = (p3.0 - p2.0).hypot(p3.1 - p2.1).max(1e-3);
+                    let u2 = ((p3.0 - p2.0) / d23, (p3.1 - p2.1) / d23);
+                    if u1.0 * u2.0 + u1.1 * u2.1 < SHARP_CORNER_DOT {
+                        Point2F {
+                            x: p2.0 - (p2.0 - p1.0) / 3.0,
+                            y: p2.1 - (p2.1 - p1.1) / 3.0,
+                        }
+                    } else {
+                        let dt23 = d23.sqrt();
+                        let tx = ((p2.0 - p1.0) / dt12 - (p3.0 - p1.0) / (dt12 + dt23)
+                            + (p3.0 - p2.0) / dt23)
+                            * dt12;
+                        let ty = ((p2.1 - p1.1) / dt12 - (p3.1 - p1.1) / (dt12 + dt23)
+                            + (p3.1 - p2.1) / dt23)
+                            * dt12;
+                        Point2F {
+                            x: p2.0 - tx / 3.0,
+                            y: p2.1 - ty / 3.0,
+                        }
+                    }
+                } else {
+                    Point2F {
+                        x: p2.0 - (p2.0 - p1.0) / 3.0,
+                        y: p2.1 - (p2.1 - p1.1) / 3.0,
+                    }
+                };
+
                 let seg = BezierSegment {
                     point1: c1,
                     point2: c2,

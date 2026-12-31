@@ -1785,6 +1785,9 @@ impl OverlayController {
                             width: width.clamp(1.5, 40.0),
                             arrowhead: is_arrow,
                         });
+                        if !is_arrow {
+                            symmetrize_recent_pen_arrowhead(&mut s.primitives, scale_r);
+                        }
                     }
                 }
             }
@@ -2198,6 +2201,207 @@ fn label_typing_dot_state(text: &str, age_s: f32) -> Option<(f32, f32)> {
         Some((0.92 * ease, 0.55 + 0.45 * ease))
     } else {
         None
+    }
+}
+
+/// Checks whether the most recently added `pen` stroke completes a model-drawn arrow
+/// (either a 3-stroke `shaft + barb1 + barb2` or a 2-stroke `shaft + 3-pt V-head` sharing
+/// the same tip vertex and color), and snaps both arrowhead wings symmetrically (`±27.5°`,
+/// matched wing length) around the shaft's exact arrival direction at the tip.
+///
+/// This fixes lopsided LLM integer coordinates (e.g. `12°` on one wing and `43°` on the other)
+/// so the shaft always sits centered between the two wings without ever inventing arrowheads
+/// on ordinary lines, boxes, checkmarks, or diagrams.
+fn symmetrize_recent_pen_arrowhead(primitives: &mut [DrawPrimitive], scale_r: f32) {
+    let n = primitives.len();
+    if n < 2 {
+        return;
+    }
+    let last_idx = n - 1;
+    let (last_pts, last_col) = match &primitives[last_idx] {
+        DrawPrimitive::Polyline {
+            points,
+            stroke,
+            arrowhead: false,
+            ..
+        } if points.len() == 2 || points.len() == 3 => (points.clone(), *stroke),
+        _ => return,
+    };
+
+    let same_col = |a: (u8, u8, u8, f32), b: (u8, u8, u8, f32)| -> bool {
+        a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && (a.3 - b.3).abs() <= 0.08
+    };
+    let tip_tol = (8.0 * scale_r).clamp(6.0, 20.0);
+    let max_barb_len = (46.0 * scale_r).clamp(24.0, 96.0);
+    let min_barb_len = (4.0 * scale_r).clamp(3.0, 14.0);
+    let search_start = last_idx.saturating_sub(8);
+
+    // Helper: extracts shaft arrival info `(tip, back_unit_dir, total_len)` from a candidate shaft.
+    let shaft_info = |pts: &[(f32, f32)]| -> Option<((f32, f32), (f32, f32), f32)> {
+        if pts.len() < 2 {
+            return None;
+        }
+        let mut total_len = 0.0f32;
+        for seg in pts.windows(2) {
+            total_len += (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
+        }
+        let tip = *pts.last()?;
+        let prev = pts[pts.len() - 2];
+        let seg_len = (tip.0 - prev.0).hypot(tip.1 - prev.1);
+        if total_len < (26.0 * scale_r).clamp(20.0, 60.0) || seg_len < 4.0 {
+            return None;
+        }
+        // Unit vector pointing BACKWARD along the shaft away from the tip
+        let back = ((prev.0 - tip.0) / seg_len, (prev.1 - tip.1) / seg_len);
+        Some((tip, back, total_len))
+    };
+
+    // Validate a pair of candidate barb vectors `(v1, v2)` originating at `tip` relative to `back`.
+    let valid_barb_pair = |v1: (f32, f32), v2: (f32, f32), back: (f32, f32), shaft_len: f32| -> Option<(f32, bool)> {
+        let l1 = v1.0.hypot(v1.1);
+        let l2 = v2.0.hypot(v2.1);
+        if l1 < min_barb_len
+            || l2 < min_barb_len
+            || l1 > max_barb_len
+            || l2 > max_barb_len
+            || l1 > shaft_len * 0.55
+            || l2 > shaft_len * 0.55
+        {
+            return None;
+        }
+        let ratio = l1.max(l2) / l1.min(l2);
+        if ratio > 1.85 {
+            return None;
+        }
+        let u1 = (v1.0 / l1, v1.1 / l1);
+        let u2 = (v2.0 / l2, v2.1 / l2);
+        let dot1 = u1.0 * back.0 + u1.1 * back.1;
+        let dot2 = u2.0 * back.0 + u2.1 * back.1;
+        // Both wings must sweep backward at acute angles (~5°..76° from backward shaft direction).
+        // Rejects 90° box corners (dot ≈ 0) and forward continuations (dot < 0).
+        if !(0.24..=0.996).contains(&dot1) || !(0.24..=0.996).contains(&dot2) {
+            return None;
+        }
+        let cross1 = back.0 * u1.1 - back.1 * u1.0;
+        let cross2 = back.0 * u2.1 - back.1 * u2.0;
+        // Must be on OPPOSITE sides of the shaft!
+        if cross1 * cross2 >= -1e-4 {
+            return None;
+        }
+        let avg_len = ((l1 + l2) * 0.5).clamp(min_barb_len, max_barb_len);
+        Some((avg_len, cross1 > 0.0))
+    };
+
+    let rotate_dir = |back: (f32, f32), angle_rad: f32| -> (f32, f32) {
+        let (sa, ca) = angle_rad.sin_cos();
+        (back.0 * ca - back.1 * sa, back.0 * sa + back.1 * ca)
+    };
+    let wing_angle = 27.5f32.to_radians();
+
+    // Case 1: 2-stroke arrow (`shaft` + 3-point V-head `[w1, tip, w2]`)
+    if last_pts.len() == 3 {
+        let mid = last_pts[1];
+        for s_idx in (search_start..last_idx).rev() {
+            let DrawPrimitive::Polyline {
+                points: ref s_pts,
+                stroke: s_col,
+                arrowhead: false,
+                ..
+            } = primitives[s_idx]
+            else {
+                continue;
+            };
+            if !same_col(s_col, last_col) {
+                continue;
+            }
+            let Some((tip, back, shaft_len)) = shaft_info(s_pts) else {
+                continue;
+            };
+            if (mid.0 - tip.0).hypot(mid.1 - tip.1) > tip_tol {
+                continue;
+            }
+            let v1 = (last_pts[0].0 - mid.0, last_pts[0].1 - mid.1);
+            let v2 = (last_pts[2].0 - mid.0, last_pts[2].1 - mid.1);
+            if let Some((wing_len, v1_pos)) = valid_barb_pair(v1, v2, back, shaft_len) {
+                let d1 = rotate_dir(back, if v1_pos { wing_angle } else { -wing_angle });
+                let d2 = rotate_dir(back, if v1_pos { -wing_angle } else { wing_angle });
+                let w1 = (tip.0 + d1.0 * wing_len, tip.1 + d1.1 * wing_len);
+                let w2 = (tip.0 + d2.0 * wing_len, tip.1 + d2.1 * wing_len);
+                if let DrawPrimitive::Polyline { ref mut points, .. } = primitives[last_idx] {
+                    *points = vec![w1, tip, w2];
+                }
+                return;
+            }
+        }
+        return;
+    }
+
+    // Case 2: 3-stroke arrow (`shaft` + `barb1` + `barb2`, each barb is a 2-point stroke)
+    if n < 3 || last_pts.len() != 2 {
+        return;
+    }
+    let barb_vec_at_tip = |pts: &[(f32, f32)], tip: (f32, f32)| -> Option<((f32, f32), bool)> {
+        if pts.len() != 2 {
+            return None;
+        }
+        let d0 = (pts[0].0 - tip.0).hypot(pts[0].1 - tip.1);
+        let d1 = (pts[1].0 - tip.0).hypot(pts[1].1 - tip.1);
+        if d0 <= tip_tol && d0 <= d1 {
+            Some(((pts[1].0 - pts[0].0, pts[1].1 - pts[0].1), true))
+        } else if d1 <= tip_tol && d1 < d0 {
+            Some(((pts[0].0 - pts[1].0, pts[0].1 - pts[1].1), false))
+        } else {
+            None
+        }
+    };
+
+    for s_idx in (search_start..last_idx).rev() {
+        let (tip, back, shaft_len) = match &primitives[s_idx] {
+            DrawPrimitive::Polyline {
+                points,
+                stroke,
+                arrowhead: false,
+                ..
+            } if same_col(*stroke, last_col) => match shaft_info(points) {
+                Some(info) => info,
+                None => continue,
+            },
+            _ => continue,
+        };
+        let Some((v2, from_tip2)) = barb_vec_at_tip(&last_pts, tip) else {
+            continue;
+        };
+        // Find the sibling barb stroke between `s_idx` and `last_idx` (or right near `s_idx`)
+        for b1_idx in (search_start..last_idx).rev() {
+            if b1_idx == s_idx {
+                continue;
+            }
+            let (v1, from_tip1) = match &primitives[b1_idx] {
+                DrawPrimitive::Polyline {
+                    points,
+                    stroke,
+                    arrowhead: false,
+                    ..
+                } if same_col(*stroke, last_col) => match barb_vec_at_tip(points, tip) {
+                    Some(v) => v,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if let Some((wing_len, v1_pos)) = valid_barb_pair(v1, v2, back, shaft_len) {
+                let d1 = rotate_dir(back, if v1_pos { wing_angle } else { -wing_angle });
+                let d2 = rotate_dir(back, if v1_pos { -wing_angle } else { wing_angle });
+                let w1 = (tip.0 + d1.0 * wing_len, tip.1 + d1.1 * wing_len);
+                let w2 = (tip.0 + d2.0 * wing_len, tip.1 + d2.1 * wing_len);
+                if let DrawPrimitive::Polyline { ref mut points, .. } = primitives[b1_idx] {
+                    *points = if from_tip1 { vec![tip, w1] } else { vec![w1, tip] };
+                }
+                if let DrawPrimitive::Polyline { ref mut points, .. } = primitives[last_idx] {
+                    *points = if from_tip2 { vec![tip, w2] } else { vec![w2, tip] };
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -4685,17 +4889,19 @@ mod tests {
         }
 
         // 3. Model-drawn 3-stroke `pen` arrows (shaft + 2 barbs) render faithfully without
-        // synthetic duplicate arrowheads, while explicit `tool: "arrow"` still enables arrowheads.
+        // synthetic duplicate arrowheads, AND lopsided barb angles are symmetrically centered
+        // around the shaft's arrival direction (including curved 3-point shafts), while explicit
+        // `tool: "arrow"` still enables arrowheads.
         ctrl.apply_command_to_scene(
-            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["290,378","365,378"]}),
+            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4.0,"points":["660,595","610,651","587,661"]}),
             Some("arr_shaft"), 1280, 720, 0, 0, 2560, 1440,
         );
         ctrl.apply_command_to_scene(
-            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["365,378","354,372"]}),
+            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4.0,"points":["587,661","593,647"]}),
             Some("arr_barb1"), 1280, 720, 0, 0, 2560, 1440,
         );
         ctrl.apply_command_to_scene(
-            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["365,378","354,384"]}),
+            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4.0,"points":["587,661","602,658"]}),
             Some("arr_barb2"), 1280, 720, 0, 0, 2560, 1440,
         );
         ctrl.apply_command_to_scene(
@@ -4706,15 +4912,32 @@ mod tests {
             let s = ctrl.scene.lock().unwrap();
             match (&s.primitives[1], &s.primitives[2], &s.primitives[3], &s.primitives[4]) {
                 (
-                    DrawPrimitive::Polyline { arrowhead: a_shaft, .. },
-                    DrawPrimitive::Polyline { arrowhead: a_b1, .. },
-                    DrawPrimitive::Polyline { arrowhead: a_b2, .. },
+                    DrawPrimitive::Polyline { points: p_shaft, arrowhead: a_shaft, .. },
+                    DrawPrimitive::Polyline { points: p_b1, arrowhead: a_b1, .. },
+                    DrawPrimitive::Polyline { points: p_b2, arrowhead: a_b2, .. },
                     DrawPrimitive::Polyline { arrowhead: a_exp, .. },
                 ) => {
                     assert!(!*a_shaft, "pen shaft must not get duplicate synthetic arrowhead");
                     assert!(!*a_b1, "pen barb 1 must not get backward synthetic arrowhead");
                     assert!(!*a_b2, "pen barb 2 must not get backward synthetic arrowhead");
                     assert!(*a_exp, "explicit tool=arrow must still render an arrowhead");
+
+                    // Verify the two wings are now centered symmetrically around the shaft arrival dir
+                    let tip = *p_shaft.last().unwrap();
+                    let prev = p_shaft[p_shaft.len() - 2];
+                    let sl = (prev.0 - tip.0).hypot(prev.1 - tip.1);
+                    let back = ((prev.0 - tip.0) / sl, (prev.1 - tip.1) / sl);
+                    let w1 = (p_b1[1].0 - tip.0, p_b1[1].1 - tip.1);
+                    let w2 = (p_b2[1].0 - tip.0, p_b2[1].1 - tip.1);
+                    let l1 = w1.0.hypot(w1.1);
+                    let l2 = w2.0.hypot(w2.1);
+                    assert!((l1 - l2).abs() < 0.5, "arrow wings should have equal length ({} vs {})", l1, l2);
+                    let dot1 = (w1.0 * back.0 + w1.1 * back.1) / l1;
+                    let dot2 = (w2.0 * back.0 + w2.1 * back.1) / l2;
+                    assert!((dot1 - dot2).abs() < 0.01, "shaft must bisect wings symmetrically ({} vs {})", dot1, dot2);
+                    let cross1 = back.0 * w1.1 - back.1 * w1.0;
+                    let cross2 = back.0 * w2.1 - back.1 * w2.0;
+                    assert!(cross1 * cross2 < 0.0, "wings must stay on opposite sides of shaft");
                 }
                 _ => panic!("expected four polylines"),
             }
