@@ -39,8 +39,14 @@ use uuid::Uuid;
 
 const OFFICIAL_SKYDIVE_USER_VERSION: i64 = 4;
 
-const CHUNK_BYTES: usize = 16 * 1024;
+const CHUNK_BYTES: usize = 32 * 1024;
 const PAGE_ITEMS: usize = 200;
+/// Maximum pages streamed per `gzip-binary-v1` `memory.history.request` (`100 * 200 = 20,000` items).
+const MAX_STREAM_PAGES: u64 = 100;
+/// Wire-size cap on compressed history stream (~1.5 MiB gzip -> ~8,000–15,000 newest items,
+/// covering 10–20+ recent sessions while completing in ~1–2s over WebRTC SCTP without stalling).
+const MAX_STREAM_GZIP_BYTES: usize = 1536 * 1024;
+const DEFAULT_MAX_HISTORY_BYTES: usize = 128 << 20;
 const MAX_LEGACY_JSON_BYTES: usize = 32 << 20;
 const MAX_SNAPSHOT_BYTES: usize = 7 << 20;
 const MAX_OFFER_BYTES: usize = 8 << 20;
@@ -84,6 +90,7 @@ CREATE TABLE IF NOT EXISTS history_items (
     record TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_history_order ON history_items(created DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_order_v2 ON history_items(created DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_history_expires ON history_items(expires_at);
 CREATE TABLE IF NOT EXISTS recent_commits (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1822,108 +1829,280 @@ impl TaskMemorySession {
             ));
         }
 
-        let json_bytes = if let Some(ref conn) = self.conn {
-            let offset = (page as i64).saturating_mul(PAGE_ITEMS as i64);
-            match &self.backend {
-                StorageBackend::OpenDiveSqlite => {
-                    let mut st = conn.prepare(
-                        "SELECT record FROM history_items \
-                         WHERE revision <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
-                         ORDER BY created DESC, id DESC \
-                         LIMIT ?3 OFFSET ?4",
-                    )?;
-                    st.bind_i64(1, self.pinned_query_max_rev as i64)?;
-                    st.bind_f64(2, self.page_time as f64)?;
-                    st.bind_i64(3, PAGE_ITEMS as i64)?;
-                    st.bind_i64(4, offset)?;
-                    let mut out = Vec::with_capacity(4096);
-                    out.push(b'[');
-                    let mut first = true;
-                    while st.step()? == StepResult::Row {
-                        if !first {
-                            out.push(b',');
-                        }
-                        first = false;
-                        let rec = st.col_text(0);
-                        out.extend_from_slice(rec.as_bytes());
-                    }
-                    out.push(b']');
-                    out
-                }
-                StorageBackend::OfficialSkydiveV4 {
-                    origin_max_rowid, ..
-                } => {
-                    let use_rowid_cap = !(rev == 0 && self.origin_revision == 0);
-                    let mut st = if use_rowid_cap {
-                        let mut s = conn.prepare(
-                            "SELECT record FROM history_items \
-                             WHERE rowid <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
-                             ORDER BY created DESC, id DESC \
-                             LIMIT ?3 OFFSET ?4",
-                        )?;
-                        s.bind_i64(1, *origin_max_rowid)?;
-                        s.bind_f64(2, self.page_time as f64)?;
-                        s.bind_i64(3, PAGE_ITEMS as i64)?;
-                        s.bind_i64(4, offset)?;
-                        s
-                    } else {
-                        let mut s = conn.prepare(
-                            "SELECT record FROM history_items \
-                             WHERE (expires_at <= 0.0 OR expires_at > ?1) \
-                             ORDER BY created DESC, id DESC \
-                             LIMIT ?2 OFFSET ?3",
-                        )?;
-                        s.bind_f64(1, self.page_time as f64)?;
-                        s.bind_i64(2, PAGE_ITEMS as i64)?;
-                        s.bind_i64(3, offset)?;
-                        s
-                    };
-                    let mut out = Vec::with_capacity(8192);
-                    out.push(b'[');
-                    let mut first = true;
-                    while st.step()? == StepResult::Row {
-                        if !first {
-                            out.push(b',');
-                        }
-                        first = false;
-                        let rec = st.col_blob(0);
-                        out.extend_from_slice(&rec);
-                    }
-                    out.push(b']');
-                    out
-                }
-            }
-        } else {
-            b"[]".to_vec()
-        };
+        let max_bytes = req["max_bytes"]
+            .as_u64()
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_HISTORY_BYTES);
 
         let mut out = Vec::new();
         match req["stream"].as_str() {
             Some("gzip-binary-v1") => {
-                let gz = gzip_encode_compressed(&json_bytes);
-                let count = gz.len().div_ceil(CHUNK_BYTES).max(1) as u32;
+                // Official Skydive `gzip-binary-v1` is a client-push multi-page stream:
+                // the server sends a single `memory.history.request` (`page_index`, `max_bytes`),
+                // expects consecutive pages (`page_index`, `page_index + 1`, ...) as 32 KiB
+                // gzipped JSON-array chunks, and remains stuck in "history still loading" until
+                // terminated by a 24-byte EOF frame `(rev, next_page, chunk_index=0, chunk_count=0)`.
+                let mut pages_sent: u64 = 0;
+                let mut total_items: usize = 0;
+                let mut total_raw: usize = 0;
+                let mut total_gz: usize = 0;
+                let max_rows = (MAX_STREAM_PAGES as i64).saturating_mul(PAGE_ITEMS as i64);
+                let start_offset = (page as i64).saturating_mul(PAGE_ITEMS as i64);
+
+                let flush_page = |cur_page: u64,
+                                  page_buf: &mut Vec<u8>,
+                                  page_count: usize,
+                                  total_raw: &mut usize,
+                                  total_gz: &mut usize,
+                                  total_items: &mut usize,
+                                  pages_sent: &mut u64,
+                                  out: &mut Vec<MemoryOutbound>|
+                 -> bool {
+                    if page_count == 0 {
+                        return false;
+                    }
+                    page_buf.push(b']');
+                    let raw_len = page_buf.len();
+                    if *pages_sent > 0 && total_raw.saturating_add(raw_len) > max_bytes {
+                        page_buf.clear();
+                        return false;
+                    }
+                    let gz = gzip_encode_compressed(page_buf);
+                    let gz_len = gz.len();
+                    if *pages_sent > 0
+                        && (total_gz.saturating_add(gz_len) > MAX_STREAM_GZIP_BYTES
+                            || total_gz.saturating_add(gz_len) > max_bytes)
+                    {
+                        page_buf.clear();
+                        return false;
+                    }
+                    if *pages_sent == 0 && raw_len > max_bytes && gz_len > max_bytes {
+                        page_buf.clear();
+                        return false;
+                    }
+                    let count = gz_len.div_ceil(CHUNK_BYTES).max(1) as u32;
+                    for (i, chunk) in gz.chunks(CHUNK_BYTES).enumerate() {
+                        let mut frame = Vec::with_capacity(24 + chunk.len());
+                        frame.extend_from_slice(&rev.to_be_bytes());
+                        frame.extend_from_slice(&cur_page.to_be_bytes());
+                        frame.extend_from_slice(&(i as u32).to_be_bytes());
+                        frame.extend_from_slice(&count.to_be_bytes());
+                        frame.extend_from_slice(chunk);
+                        out.push(MemoryOutbound::Binary(frame));
+                    }
+                    *total_raw = total_raw.saturating_add(raw_len);
+                    *total_gz = total_gz.saturating_add(gz_len);
+                    *total_items = total_items.saturating_add(page_count);
+                    *pages_sent += 1;
+                    page_buf.clear();
+                    true
+                };
+
+                if let Some(ref conn) = self.conn {
+                    let mut st = match &self.backend {
+                        StorageBackend::OpenDiveSqlite => {
+                            let mut s = conn.prepare(
+                                "SELECT record FROM history_items \
+                                 WHERE revision <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                                 ORDER BY created DESC, id ASC \
+                                 LIMIT ?3 OFFSET ?4",
+                            )?;
+                            s.bind_i64(1, self.pinned_query_max_rev as i64)?;
+                            s.bind_f64(2, self.page_time as f64)?;
+                            s.bind_i64(3, max_rows)?;
+                            s.bind_i64(4, start_offset)?;
+                            s
+                        }
+                        StorageBackend::OfficialSkydiveV4 {
+                            origin_max_rowid, ..
+                        } => {
+                            let use_rowid_cap = !(rev == 0 && self.origin_revision == 0);
+                            if use_rowid_cap {
+                                let mut s = conn.prepare(
+                                    "SELECT record FROM history_items \
+                                     WHERE rowid <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                                     ORDER BY created DESC, id ASC \
+                                     LIMIT ?3 OFFSET ?4",
+                                )?;
+                                s.bind_i64(1, *origin_max_rowid)?;
+                                s.bind_f64(2, self.page_time as f64)?;
+                                s.bind_i64(3, max_rows)?;
+                                s.bind_i64(4, start_offset)?;
+                                s
+                            } else {
+                                let mut s = conn.prepare(
+                                    "SELECT record FROM history_items \
+                                     WHERE (expires_at <= 0.0 OR expires_at > ?1) \
+                                     ORDER BY created DESC, id ASC \
+                                     LIMIT ?2 OFFSET ?3",
+                                )?;
+                                s.bind_f64(1, self.page_time as f64)?;
+                                s.bind_i64(2, max_rows)?;
+                                s.bind_i64(3, start_offset)?;
+                                s
+                            }
+                        }
+                    };
+
+                    let is_official =
+                        matches!(self.backend, StorageBackend::OfficialSkydiveV4 { .. });
+                    let mut page_buf = Vec::with_capacity(8192);
+                    let mut page_count = 0usize;
+                    let mut stopped = false;
+
+                    while st.step()? == StepResult::Row {
+                        if page_count == 0 {
+                            page_buf.push(b'[');
+                        } else {
+                            page_buf.push(b',');
+                        }
+                        if is_official {
+                            let rec = st.col_blob(0);
+                            page_buf.extend_from_slice(&rec);
+                        } else {
+                            let rec = st.col_text(0);
+                            page_buf.extend_from_slice(rec.as_bytes());
+                        }
+                        page_count += 1;
+
+                        if page_count >= PAGE_ITEMS {
+                            let cur_page = page + pages_sent;
+                            if !flush_page(
+                                cur_page,
+                                &mut page_buf,
+                                page_count,
+                                &mut total_raw,
+                                &mut total_gz,
+                                &mut total_items,
+                                &mut pages_sent,
+                                &mut out,
+                            ) {
+                                stopped = true;
+                                page_count = 0;
+                                break;
+                            }
+                            page_count = 0;
+                            if pages_sent >= MAX_STREAM_PAGES {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !stopped && page_count > 0 {
+                        let cur_page = page + pages_sent;
+                        let _ = flush_page(
+                            cur_page,
+                            &mut page_buf,
+                            page_count,
+                            &mut total_raw,
+                            &mut total_gz,
+                            &mut total_items,
+                            &mut pages_sent,
+                            &mut out,
+                        );
+                    }
+                }
+
+                // Always emit the 24-byte EOF terminator frame (`chunk_index=0, chunk_count=0`)
+                // so the server marks history loading complete (including for empty archives!).
+                let eof_page = page + pages_sent;
+                let mut eof = Vec::with_capacity(24);
+                eof.extend_from_slice(&rev.to_be_bytes());
+                eof.extend_from_slice(&eof_page.to_be_bytes());
+                eof.extend_from_slice(&0u32.to_be_bytes());
+                eof.extend_from_slice(&0u32.to_be_bytes());
+                out.push(MemoryOutbound::Binary(eof));
+
                 logx::info(
                     "MEM",
                     &format!(
-                        "history page rev={} page={} raw={}B gzip={}B chunks={}",
+                        "history stream rev={} start_page={} pages={} items={} raw={}B gzip={}B frames={} (incl. EOF)",
                         rev,
                         page,
-                        json_bytes.len(),
-                        gz.len(),
-                        count
+                        pages_sent,
+                        total_items,
+                        total_raw,
+                        total_gz,
+                        out.len()
                     ),
                 );
-                for (i, chunk) in gz.chunks(CHUNK_BYTES).enumerate() {
-                    let mut frame = Vec::with_capacity(24 + chunk.len());
-                    frame.extend_from_slice(&rev.to_be_bytes());
-                    frame.extend_from_slice(&page.to_be_bytes());
-                    frame.extend_from_slice(&(i as u32).to_be_bytes());
-                    frame.extend_from_slice(&count.to_be_bytes());
-                    frame.extend_from_slice(chunk);
-                    out.push(MemoryOutbound::Binary(frame));
-                }
             }
             None | Some("json") => {
+                let json_bytes = if let Some(ref conn) = self.conn {
+                    let offset = (page as i64).saturating_mul(PAGE_ITEMS as i64);
+                    match &self.backend {
+                        StorageBackend::OpenDiveSqlite => {
+                            let mut st = conn.prepare(
+                                "SELECT record FROM history_items \
+                                 WHERE revision <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                                 ORDER BY created DESC, id ASC \
+                                 LIMIT ?3 OFFSET ?4",
+                            )?;
+                            st.bind_i64(1, self.pinned_query_max_rev as i64)?;
+                            st.bind_f64(2, self.page_time as f64)?;
+                            st.bind_i64(3, PAGE_ITEMS as i64)?;
+                            st.bind_i64(4, offset)?;
+                            let mut buf = Vec::with_capacity(4096);
+                            buf.push(b'[');
+                            let mut first = true;
+                            while st.step()? == StepResult::Row {
+                                if !first {
+                                    buf.push(b',');
+                                }
+                                first = false;
+                                let rec = st.col_text(0);
+                                buf.extend_from_slice(rec.as_bytes());
+                            }
+                            buf.push(b']');
+                            buf
+                        }
+                        StorageBackend::OfficialSkydiveV4 {
+                            origin_max_rowid, ..
+                        } => {
+                            let use_rowid_cap = !(rev == 0 && self.origin_revision == 0);
+                            let mut st = if use_rowid_cap {
+                                let mut s = conn.prepare(
+                                    "SELECT record FROM history_items \
+                                     WHERE rowid <= ?1 AND (expires_at <= 0.0 OR expires_at > ?2) \
+                                     ORDER BY created DESC, id ASC \
+                                     LIMIT ?3 OFFSET ?4",
+                                )?;
+                                s.bind_i64(1, *origin_max_rowid)?;
+                                s.bind_f64(2, self.page_time as f64)?;
+                                s.bind_i64(3, PAGE_ITEMS as i64)?;
+                                s.bind_i64(4, offset)?;
+                                s
+                            } else {
+                                let mut s = conn.prepare(
+                                    "SELECT record FROM history_items \
+                                     WHERE (expires_at <= 0.0 OR expires_at > ?1) \
+                                     ORDER BY created DESC, id ASC \
+                                     LIMIT ?2 OFFSET ?3",
+                                )?;
+                                s.bind_f64(1, self.page_time as f64)?;
+                                s.bind_i64(2, PAGE_ITEMS as i64)?;
+                                s.bind_i64(3, offset)?;
+                                s
+                            };
+                            let mut buf = Vec::with_capacity(8192);
+                            buf.push(b'[');
+                            let mut first = true;
+                            while st.step()? == StepResult::Row {
+                                if !first {
+                                    buf.push(b',');
+                                }
+                                first = false;
+                                let rec = st.col_blob(0);
+                                buf.extend_from_slice(&rec);
+                            }
+                            buf.push(b']');
+                            buf
+                        }
+                    }
+                } else {
+                    b"[]".to_vec()
+                };
                 let count = json_bytes.len().div_ceil(CHUNK_BYTES).max(1);
                 for (i, chunk) in json_bytes.chunks(CHUNK_BYTES).enumerate() {
                     out.push(MemoryOutbound::Json(with_event_id(json!({
@@ -3798,22 +3977,68 @@ mod tests {
         Ok(out)
     }
 
-    fn unpack_binary_pages(outbound: &[MemoryOutbound], rev: u64, page: u64) -> Vec<Value> {
-        let mut gz = Vec::new();
-        let total = outbound.len() as u32;
-        for (idx, item) in outbound.iter().enumerate() {
+    /// Unpacks a complete `gzip-binary-v1` stream (0+ consecutive pages starting at `start_page`,
+    /// followed by the mandatory 24-byte EOF terminator `(rev, next_page, 0, 0)`), returning
+    /// `(pages, eof_page_index)`.
+    fn unpack_binary_stream(outbound: &[MemoryOutbound], rev: u64, start_page: u64) -> (Vec<Vec<Value>>, u64) {
+        assert!(
+            !outbound.is_empty(),
+            "gzip-binary-v1 stream must contain at least the 24-byte EOF frame"
+        );
+        let mut pages: Vec<Vec<Value>> = Vec::new();
+        let mut expected_page = start_page;
+        let mut cur_gz: Vec<u8> = Vec::new();
+        let mut expected_chunk: u32 = 0;
+        let mut expected_count: Option<u32> = None;
+        let mut saw_eof = false;
+
+        for item in outbound {
+            assert!(!saw_eof, "unexpected frame after gzip-binary-v1 EOF frame");
             let MemoryOutbound::Binary(frame) = item else {
                 panic!("Expected binary frame");
             };
-            assert!(frame.len() <= CHUNK_BYTES + 24);
-            assert_eq!(&frame[0..8], &rev.to_be_bytes());
-            assert_eq!(&frame[8..16], &page.to_be_bytes());
-            assert_eq!(&frame[16..20], &(idx as u32).to_be_bytes());
-            assert_eq!(&frame[20..24], &total.to_be_bytes());
-            gz.extend_from_slice(&frame[24..]);
+            assert!(frame.len() >= 24 && frame.len() <= CHUNK_BYTES + 24);
+            let f_rev = u64::from_be_bytes(frame[0..8].try_into().unwrap());
+            let f_page = u64::from_be_bytes(frame[8..16].try_into().unwrap());
+            let f_idx = u32::from_be_bytes(frame[16..20].try_into().unwrap());
+            let f_cnt = u32::from_be_bytes(frame[20..24].try_into().unwrap());
+            assert_eq!(f_rev, rev, "origin_revision mismatch");
+            assert_eq!(f_page, expected_page, "page_index must be strictly consecutive");
+
+            if f_cnt == 0 {
+                assert_eq!(expected_count, None, "EOF cannot interrupt a partial page");
+                assert_eq!(f_idx, 0, "EOF frame must have chunk_index=0");
+                assert_eq!(frame.len(), 24, "EOF frame must have 0 payload bytes");
+                saw_eof = true;
+                break;
+            }
+
+            let cnt = *expected_count.get_or_insert(f_cnt);
+            assert_eq!(f_cnt, cnt, "chunk_count changed mid-page");
+            assert_eq!(f_idx, expected_chunk, "chunk_index out of order");
+            cur_gz.extend_from_slice(&frame[24..]);
+            expected_chunk += 1;
+
+            if expected_chunk == cnt {
+                let raw = gzip_decode_any(&cur_gz).expect("valid gzip stream");
+                let arr: Vec<Value> = serde_json::from_slice(&raw).expect("valid JSON array");
+                assert!(!arr.is_empty(), "non-EOF data page must be non-empty");
+                pages.push(arr);
+                cur_gz.clear();
+                expected_chunk = 0;
+                expected_count = None;
+                expected_page += 1;
+            }
         }
-        let raw = gzip_decode_any(&gz).expect("valid gzip stream");
-        serde_json::from_slice(&raw).expect("valid JSON array")
+
+        assert!(saw_eof, "gzip-binary-v1 stream must end with (rev, next_page, 0, 0) EOF frame");
+        assert_eq!(expected_count, None);
+        (pages, expected_page)
+    }
+
+    fn unpack_binary_pages(outbound: &[MemoryOutbound], rev: u64, start_page: u64) -> Vec<Value> {
+        let (pages, _) = unpack_binary_stream(outbound, rev, start_page);
+        pages.into_iter().flatten().collect()
     }
 
     fn first_update() -> Value {
@@ -4160,7 +4385,7 @@ mod tests {
     }
 
     #[test]
-    fn history_page_orders_created_desc_id_desc_matching_official_skydive() {
+    fn history_page_orders_created_desc_id_asc_matching_official_skydive() {
         let dir = temp_dir();
         let mut sess = TaskMemorySession::open(&dir, "order_test").unwrap();
         sess.handle_event(&json!({
@@ -4178,12 +4403,78 @@ mod tests {
         }))
         .unwrap();
         let res = sess.handle_event(&history_req(1, 0, "gzip-binary-v1")).unwrap();
-        let items = unpack_binary_pages(&res.outbound, 1, 0);
-        let ids: Vec<&str> = items
+        let (pages, eof_page) = unpack_binary_stream(&res.outbound, 1, 0);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(eof_page, 1);
+        let ids: Vec<&str> = pages[0]
             .iter()
             .map(|v| v["id"].as_str().unwrap_or_default())
             .collect();
-        assert_eq!(ids, vec!["item000003", "item000002", "item000001", "item000000"]);
+        assert_eq!(ids, vec!["item000001", "item000002", "item000003", "item000000"]);
+        drop(sess);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gzip_binary_v1_empty_archive_and_max_bytes_emit_clean_eof_frame() {
+        let dir = temp_dir();
+        // 1. Fresh empty archive flushed after initial 3s wait -> emits ONLY 24-byte EOF (0, 0, 0, 0)
+        let mut empty_sess = TaskMemorySession::open(&dir, "empty_eof").unwrap();
+        let deferred = empty_sess
+            .handle_event(&history_req(0, 0, "gzip-binary-v1"))
+            .unwrap();
+        assert!(deferred.deferred_initial_page);
+        let flushed = empty_sess.flush_initial_page().unwrap();
+        assert!(flushed.sent_history_page);
+        assert_eq!(flushed.outbound.len(), 1);
+        let (pages, eof_page) = unpack_binary_stream(&flushed.outbound, 0, 0);
+        assert!(pages.is_empty());
+        assert_eq!(eof_page, 0);
+        drop(empty_sess);
+
+        // 2. Multi-page archive with tight max_bytes stops before exceeding budget and ends with EOF
+        let mut sess = TaskMemorySession::open(&dir, "budget_eof").unwrap();
+        let mut items = Vec::new();
+        for k in 1..=450u64 {
+            items.push(json!({
+                "id": format!("item_{:06}", k),
+                "created": k as f64,
+                "ciphertext": "opaque_payload_padding_0123456789abcdef"
+            }));
+        }
+        sess.handle_event(&json!({
+            "type": "memory.update",
+            "update": {
+                "base_revision": 0,
+                "update_id": "upd_450",
+                "upsert_items": items
+            }
+        }))
+        .unwrap();
+
+        // Full stream sends 3 pages (200 + 200 + 50) + EOF at page 3
+        let full = sess.handle_event(&history_req(1, 0, "gzip-binary-v1")).unwrap();
+        let (full_pages, full_eof) = unpack_binary_stream(&full.outbound, 1, 0);
+        assert_eq!(full_pages.len(), 3);
+        assert_eq!(full_pages[0].len(), 200);
+        assert_eq!(full_pages[1].len(), 200);
+        assert_eq!(full_pages[2].len(), 50);
+        assert_eq!(full_eof, 3);
+
+        // Tight max_bytes (~25 KiB raw, enough for 1 page of 200 items ~20 KiB, not 2 pages ~40 KiB)
+        let capped = sess
+            .handle_event(&json!({
+                "type": "memory.history.request",
+                "origin_revision": 1,
+                "page_index": 0,
+                "max_bytes": 25_000,
+                "stream": "gzip-binary-v1"
+            }))
+            .unwrap();
+        let (cap_pages, cap_eof) = unpack_binary_stream(&capped.outbound, 1, 0);
+        assert_eq!(cap_pages.len(), 1);
+        assert_eq!(cap_pages[0].len(), 200);
+        assert_eq!(cap_eof, 1);
         drop(sess);
         let _ = fs::remove_dir_all(dir);
     }
@@ -4362,16 +4653,24 @@ mod tests {
         assert_eq!(offer["history"]["remaining_items"], MAX_ITEMS - 2500);
 
         let p0 = sess2.handle_event(&history_req(25, 0, "gzip-binary-v1")).unwrap();
-        let p0_items = unpack_binary_pages(&p0.outbound, 25, 0);
-        assert_eq!(p0_items.len(), 200);
-        assert_eq!(p0_items[0]["id"], "item_002500");
-        assert_eq!(p0_items[199]["id"], "item_002301");
+        let (pages, eof_page) = unpack_binary_stream(&p0.outbound, 25, 0);
+        assert_eq!(pages.len(), 13);
+        assert_eq!(eof_page, 13);
+        assert_eq!(pages[0].len(), 200);
+        assert_eq!(pages[0][0]["id"], "item_002500");
+        assert_eq!(pages[0][199]["id"], "item_002301");
+        assert_eq!(pages[12].len(), 100);
+        assert_eq!(pages[12][0]["id"], "item_000100");
+        assert_eq!(pages[12][99]["id"], "item_000001");
 
+        // Requesting from an offset page_index=12 streams only the tail page + EOF at page 13
         let p12 = sess2.handle_event(&history_req(25, 12, "gzip-binary-v1")).unwrap();
-        let p12_items = unpack_binary_pages(&p12.outbound, 25, 12);
-        assert_eq!(p12_items.len(), 100);
-        assert_eq!(p12_items[0]["id"], "item_000100");
-        assert_eq!(p12_items[99]["id"], "item_000001");
+        let (p12_pages, p12_eof) = unpack_binary_stream(&p12.outbound, 25, 12);
+        assert_eq!(p12_pages.len(), 1);
+        assert_eq!(p12_eof, 13);
+        assert_eq!(p12_pages[0].len(), 100);
+        assert_eq!(p12_pages[0][0]["id"], "item_000100");
+        assert_eq!(p12_pages[0][99]["id"], "item_000001");
 
         drop(sess2);
         let _ = fs::remove_dir_all(dir);

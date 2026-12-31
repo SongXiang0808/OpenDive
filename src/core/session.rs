@@ -390,22 +390,44 @@ fn should_warn_dc_stall(
 /// Returns `true` when an interactive stall has persisted beyond the warning grace window
 /// (`+11..16s`) while a task or user turn is still waiting for the model, justifying a seamless
 /// automatic reconnect instead of leaving the user stuck on a silent zombie session.
+///
+/// Even if the user is still speaking into the microphone trying to wake a frozen server
+/// (`user_speaking == true`), once `stall_warned` is already active and silence exceeds the
+/// reconnect budget by an extra 8s, allow auto-reconnect so repeated speech cannot block recovery.
 fn should_auto_reconnect_stall(
     active_task: bool,
     dc_silence_s: u64,
     pending_user_s: Option<u64>,
     user_speaking: bool,
+    stall_warned: bool,
     reasoning_wait_s: u64,
 ) -> bool {
-    if user_speaking {
-        return false;
-    }
     let wait_s = reasoning_wait_s.max(14);
     let grace_s = if wait_s >= 28 { 16 } else if wait_s >= 20 { 14 } else { 11 };
     let reconnect_wait_s = wait_s.saturating_add(grace_s);
     let task_reconnect_s = wait_s.saturating_add(8).max(24).saturating_add(12);
+    if user_speaking {
+        if !stall_warned {
+            return false;
+        }
+        let speaking_override_s = reconnect_wait_s.saturating_add(8);
+        let task_override_s = task_reconnect_s.saturating_add(8);
+        return (active_task && dc_silence_s >= task_override_s)
+            || (dc_silence_s >= speaking_override_s
+                && pending_user_s.is_some_and(|s| s >= speaking_override_s));
+    }
     (active_task && dc_silence_s >= task_reconnect_s)
         || (dc_silence_s >= reconnect_wait_s && pending_user_s.is_some_and(|s| s >= reconnect_wait_s))
+}
+
+/// Updates `pending_user_turn_at` on sustained speech transitions without wiping an already
+/// unanswered user turn (e.g., when the user repeats "Hello?" into a stalled session).
+/// Only genuine server model activity (`counts_as_activity`) clears an unanswered turn.
+fn preserve_pending_turn_on_speech_end(
+    pending_user_turn_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    pending_user_turn_at.get_or_insert(now);
 }
 
 /// Returns `true` if an incoming DataChannel event represents genuine model/task progress.
@@ -551,11 +573,25 @@ fn test_should_warn_dc_stall_thresholds() {
     assert!(should_warn_dc_stall(false, 30, Some(30), false, xhigh_wait));
 
     // Prolonged stall past warning grace qualifies for seamless auto-reconnect.
-    assert!(!should_auto_reconnect_stall(true, 35, None, false, low_wait));
-    assert!(should_auto_reconnect_stall(true, 36, None, false, low_wait));
-    assert!(!should_auto_reconnect_stall(true, 90, None, true, low_wait));
-    assert!(!should_auto_reconnect_stall(false, 25, Some(25), false, low_wait));
-    assert!(should_auto_reconnect_stall(false, 26, Some(26), false, low_wait));
+    assert!(!should_auto_reconnect_stall(true, 35, None, false, true, low_wait));
+    assert!(should_auto_reconnect_stall(true, 36, None, false, true, low_wait));
+    // Active speech suppresses reconnect before warning, but cannot block forever after stall_warned.
+    assert!(!should_auto_reconnect_stall(true, 90, None, true, false, low_wait));
+    assert!(!should_auto_reconnect_stall(false, 30, Some(30), true, true, low_wait));
+    assert!(should_auto_reconnect_stall(false, 34, Some(34), true, true, low_wait));
+    assert!(should_auto_reconnect_stall(true, 44, None, true, true, low_wait));
+    assert!(!should_auto_reconnect_stall(false, 25, Some(25), false, true, low_wait));
+    assert!(should_auto_reconnect_stall(false, 26, Some(26), false, true, low_wait));
+
+    // Repeated follow-up speech must preserve the earliest unanswered turn timestamp.
+    let first_turn = Instant::now() - Duration::from_secs(20);
+    let mut pending = Some(first_turn);
+    preserve_pending_turn_on_speech_end(&mut pending, Instant::now());
+    assert_eq!(pending, Some(first_turn));
+    let mut empty_pending = None;
+    let t_now = Instant::now();
+    preserve_pending_turn_on_speech_end(&mut empty_pending, t_now);
+    assert_eq!(empty_pending, Some(t_now));
 
     // Passive safety-allowed pings, transport input.accepted, and user-only memory echoes must NOT
     // reset model-silence clock or clear pending_user_turn_at!
@@ -597,9 +633,35 @@ fn test_should_warn_dc_stall_thresholds() {
     ));
 }
 
+const HISTORY_DC_HIGH_WATER_BYTES: u64 = 512 * 1024;
+
+/// Pumps queued binary `gzip-binary-v1` history frames (including the trailing 24-byte EOF frame)
+/// into the WebRTC DataChannel while keeping SCTP buffered bytes below `HISTORY_DC_HIGH_WATER_BYTES`.
+/// Returns `true` if every attempted send succeeded (`false` if a DataChannel send failed).
+fn pump_history_frames(queue: &mut VecDeque<Vec<u8>>, rtc: &RtcPeer) -> bool {
+    let mut all_ok = true;
+    while let Some(front) = queue.front() {
+        let buffered = rtc.dc_buffered_bytes();
+        // Always let the very first frame through when buffer is empty; once above 512 KiB,
+        // yield back to the tokio event loop so SCTP drains smoothly without stalling control traffic.
+        if buffered >= HISTORY_DC_HIGH_WATER_BYTES {
+            break;
+        }
+        let ok = rtc.send_binary(front);
+        queue.pop_front();
+        if !ok {
+            all_ok = false;
+            queue.clear();
+            break;
+        }
+    }
+    all_ok
+}
+
 fn dispatch_memory_result(
     res: &MemoryHandleResult,
     rtc: &RtcPeer,
+    pending_history_frames: &mut VecDeque<Vec<u8>>,
     recorder: &Option<Arc<SessionRecorder>>,
     shared_state: &SharedAppState,
     emit: &impl Fn(UiEvent),
@@ -619,12 +681,14 @@ fn dispatch_memory_result(
             }
             MemoryOutbound::Binary(bytes) => {
                 binary_chunks += 1;
-                if !rtc.send_binary(bytes) {
-                    all_ok = false;
-                }
+                pending_history_frames.push_back(bytes.clone());
             }
         }
     }
+    if !pending_history_frames.is_empty() && !pump_history_frames(pending_history_frames, rtc) {
+        all_ok = false;
+    }
+    let queued_remaining = pending_history_frames.len();
     if let Some(rev) = res.committed_revision {
         if let Some(ref rec) = recorder {
             rec.record_event(
@@ -663,15 +727,17 @@ fn dispatch_memory_result(
                     "page": res.page_index.unwrap_or(0),
                     "binary_chunks": binary_chunks,
                     "json_chunks": json_chunks,
+                    "queued_remaining": queued_remaining,
                 }),
             );
         }
         let msg = format!(
-            "Sent history page (rev={}, page={}, binary_chunks={}, json_chunks={}, ok={})",
+            "Sent history page (rev={}, page={}, binary_chunks={}, json_chunks={}, queued={}, ok={})",
             res.page_rev.unwrap_or(0),
             res.page_index.unwrap_or(0),
             binary_chunks,
             json_chunks,
+            queued_remaining,
             all_ok
         );
         if all_ok {
@@ -1287,6 +1353,7 @@ pub async fn run_session(
     let mut session_created = false;
     let mut memory_draft: Option<String> = None;
     let mut sent_history_page = false;
+    let mut pending_history_frames: VecDeque<Vec<u8>> = VecDeque::new();
     let mut memory_deadline: Option<tokio::time::Instant> = None;
     let mut active_task_running = false;
     let mut epoch_protocol=false;
@@ -1330,15 +1397,18 @@ pub async fn run_session(
                                         if dispatch_memory_result(
                                             &res,
                                             &rtc,
+                                            &mut pending_history_frames,
                                             &recorder,
                                             &shared_state,
                                             &emit,
                                         )
                                         {
                                             sent_history_page = true;
-                                            memory_deadline = None;
-                                            if let Some(text) = memory_draft.take() {
-                                                send_typed_input(&rtc, &recorder, &text, &emit);
+                                            if pending_history_frames.is_empty() {
+                                                memory_deadline = None;
+                                                if let Some(text) = memory_draft.take() {
+                                                    send_typed_input(&rtc, &recorder, &text, &emit);
+                                                }
                                             }
                                         }
                                     }
@@ -1357,13 +1427,13 @@ pub async fn run_session(
                                     );
                                 }
                                 if let Some(text) = mem.take_draft() {
-                                    if sent_history_page {
+                                    if sent_history_page && pending_history_frames.is_empty() {
                                         send_typed_input(&rtc, &recorder, &text, &emit);
                                     } else {
                                         memory_draft = Some(text);
                                         memory_deadline = Some(
                                             tokio::time::Instant::now()
-                                                + Duration::from_millis(1500),
+                                                + Duration::from_millis(2600),
                                         );
                                     }
                                 }
@@ -2107,6 +2177,7 @@ pub async fn run_session(
     let mut esc_tick=tokio::time::interval(Duration::from_millis(35));
     let mut notice_tick=tokio::time::interval(Duration::from_millis(40));
     let mut finish_tick=tokio::time::interval(Duration::from_millis(40));
+    let mut history_pump_tick = tokio::time::interval(Duration::from_millis(20));
     let mut prev_esc_down = false;
     let mut last_esc_tap: Option<Instant> = None;
     let mut last_server_dc_at = Instant::now();
@@ -2161,6 +2232,19 @@ pub async fn run_session(
         }
 
         tokio::select! {
+            _ = history_pump_tick.tick(), if !pending_history_frames.is_empty() => {
+                let ok = pump_history_frames(&mut pending_history_frames, &rtc);
+                if !ok {
+                    logx::warn("MEM", "Paced history binary frame pump failed on DataChannel");
+                }
+                if pending_history_frames.is_empty() {
+                    logx::info("MEM", "Paced history stream finished draining (incl. EOF)");
+                    memory_deadline = None;
+                    if let Some(text) = memory_draft.take() {
+                        send_typed_input(&rtc, &recorder, &text, &emit);
+                    }
+                }
+            }
             _ = async {
                 if let Some(at) = memory_deadline {
                     tokio::time::sleep_until(at).await;
@@ -2173,6 +2257,7 @@ pub async fn run_session(
                             let _ = dispatch_memory_result(
                                 &res,
                                 &rtc,
+                                &mut pending_history_frames,
                                 &recorder,
                                 &shared_state,
                                 &emit,
@@ -2268,12 +2353,11 @@ pub async fn run_session(
                     if delta_speech >= 10 || lvl >= 0.12 {
                         speech_streak = speech_streak.saturating_add(1);
                         if speech_streak >= 3 {
-                            // User is actively speaking sustained speech (~1.35s+): do NOT start
-                            // the server-silence timer until speech finishes, and ignore brief
-                            // desk taps / background coughs so idle sessions never falsely warn!
+                            // User is actively speaking sustained speech (~1.35s+): mark speaking,
+                            // but NEVER wipe an already-unanswered `pending_user_turn_at` (so
+                            // repeating "Hello?" into a frozen server cannot reset auto-reconnect).
                             user_speaking = true;
                             last_speech_at = Some(Instant::now());
-                            pending_user_turn_at = None;
                         }
                     } else {
                         speech_streak = 0;
@@ -2282,7 +2366,10 @@ pub async fn run_session(
                                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
                         {
                             user_speaking = false;
-                            pending_user_turn_at = Some(Instant::now());
+                            preserve_pending_turn_on_speech_end(
+                                &mut pending_user_turn_at,
+                                Instant::now(),
+                            );
                         }
                     }
                 } else {
@@ -2421,6 +2508,7 @@ pub async fn run_session(
                         dc_silence_s,
                         pending_user_s,
                         user_speaking,
+                        stall_warned,
                         reasoning_stall_wait_s,
                     ) {
                         logx::warn(
@@ -2547,19 +2635,20 @@ pub async fn run_session(
                             cmd_queue.1.notify_all();
                         }
                         let _ = send_typed_input(&rtc, &recorder, trimmed, &emit);
-                        // Always start a fresh turn clock on explicit typed input so an old
-                        // background mic-noise timestamp can NEVER pop a stall banner 1s after Enter!
+                        // Start a fresh turn clock on explicit typed input when healthy so an old
+                        // background mic-noise timestamp cannot pop a banner 1s after Enter; when
+                        // already stall_warned, preserve the silence/pending timers so typing into
+                        // a dead session does not delay auto-reconnect (live replies clear both).
                         let now = Instant::now();
-                        pending_user_turn_at = Some(now);
-                        last_server_dc_at = now;
+                        if stall_warned {
+                            preserve_pending_turn_on_speech_end(&mut pending_user_turn_at, now);
+                        } else {
+                            pending_user_turn_at = Some(now);
+                            last_server_dc_at = now;
+                        }
                         user_speaking = false;
                         last_speech_at = None;
                         speech_streak = 0;
-                        if stall_warned {
-                            stall_warned = false;
-                            last_stall_update_at = None;
-                            emit(UiEvent::StallWarning(None));
-                        }
                     }
                 }
             }
@@ -2614,17 +2703,26 @@ pub async fn run_session(
                                                 if dispatch_memory_result(
                                                     &res,
                                                     &rtc,
+                                                    &mut pending_history_frames,
                                                     &recorder,
                                                     &shared_state,
                                                     &emit,
                                                 ) {
-                                                    memory_deadline = None;
-                                                    if let Some(text) = memory_draft.take() {
-                                                        send_typed_input(
-                                                            &rtc,
-                                                            &recorder,
-                                                            &text,
-                                                            &emit,
+                                                    if pending_history_frames.is_empty() {
+                                                        memory_deadline = None;
+                                                        if let Some(text) = memory_draft.take() {
+                                                            send_typed_input(
+                                                                &rtc,
+                                                                &recorder,
+                                                                &text,
+                                                                &emit,
+                                                            );
+                                                        }
+                                                    } else if memory_draft.is_some() {
+                                                        // Give paced multi-page history stream up to 4s to finish draining EOF
+                                                        memory_deadline = Some(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_secs(4),
                                                         );
                                                     }
                                                 }
