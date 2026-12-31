@@ -1765,21 +1765,19 @@ impl OverlayController {
                         .and_then(|v| v.as_f64())
                         .map(|n| n as f32)
                         .unwrap_or(base_w)
-                        * scale_r;
+                        * scale_r
+                        * 0.72;
                     let stroke_pts = if pts.len() == 1 {
                         vec![pts[0], (pts[0].0 + 0.5, pts[0].1)]
                     } else {
                         pts
                     };
                     if let Ok(mut s) = self.scene.lock() {
-                        let is_arrow = tool == "arrow"
-                            || (stroke_pts.len() == 2
-                                && should_render_pen_as_arrow(
-                                    stroke_pts[0],
-                                    stroke_pts[1],
-                                    &s.primitives,
-                                    &s.hit_targets,
-                                ));
+                        // Official Skydive renders `pen..pen7` faithfully without inventing
+                        // synthetic arrowheads: the model draws arrows itself using explicit
+                        // shaft + barb strokes, so auto-adding arrowheads on 2-point pen
+                        // strokes caused double/backward barbs at every arrow tip.
+                        let is_arrow = tool == "arrow";
                         s.upsert(DrawPrimitive::Polyline {
                             id,
                             points: stroke_pts,
@@ -2201,48 +2199,6 @@ fn label_typing_dot_state(text: &str, age_s: f32) -> Option<(f32, f32)> {
     } else {
         None
     }
-}
-
-/// Decides whether a 2-point `computer.ink` `pen` stroke represents a directional callout/pointer
-/// arrow (pointing from a label or angled toward a UI target) vs a plain horizontal underline.
-fn should_render_pen_as_arrow(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    primitives: &[DrawPrimitive],
-    hit_targets: &[HitTarget],
-) -> bool {
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let len = dx.hypot(dy);
-    if len < 20.0 {
-        return false;
-    }
-    // Angled or vertical 2-point strokes are unmistakable directional pointers/arrows.
-    if dy.abs() > len * 0.16 {
-        return true;
-    }
-    // Even nearly horizontal 2-point strokes starting right beside a label card are callout arrows.
-    let near_rect = |r: (f32, f32, f32, f32)| -> bool {
-        let margin = 105.0f32;
-        p0.0 >= r.0 - margin
-            && p0.0 <= r.0 + r.2 + margin
-            && p0.1 >= r.1 - margin
-            && p0.1 <= r.1 + r.3 + margin
-    };
-    if hit_targets
-        .iter()
-        .any(|t| t.is_label_card && near_rect(t.rect))
-    {
-        return true;
-    }
-    primitives.iter().any(|p| {
-        if matches!(p, DrawPrimitive::Label { .. }) {
-            let (x0, y0, x1, y1) = p.bounds();
-            near_rect((x0, y0, x1 - x0, y1 - y0))
-        } else {
-            false
-        }
-    })
 }
 
 fn compute_cua_cursor_draw_params(
@@ -4728,26 +4684,39 @@ mod tests {
             other => panic!("expected moved Label, got {:?}", other),
         }
 
-        // 3. 2-point directional pen pointer stroke renders as an arrowhead, while multi-point stroke stays plain ink
+        // 3. Model-drawn 3-stroke `pen` arrows (shaft + 2 barbs) render faithfully without
+        // synthetic duplicate arrowheads, while explicit `tool: "arrow"` still enables arrowheads.
         ctrl.apply_command_to_scene(
-            &json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4.0,"points":["1058,245","1113,207"]}),
-            Some("arr_1"), 1280, 720, 0, 0, 1280, 720,
+            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["290,378","365,378"]}),
+            Some("arr_shaft"), 1280, 720, 0, 0, 2560, 1440,
         );
         ctrl.apply_command_to_scene(
-            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["100,100","140,120","180,100"]}),
-            Some("free_1"), 1280, 720, 0, 0, 1280, 720,
+            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["365,378","354,372"]}),
+            Some("arr_barb1"), 1280, 720, 0, 0, 2560, 1440,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"pen","color":"blue","size":4.0,"points":["365,378","354,384"]}),
+            Some("arr_barb2"), 1280, 720, 0, 0, 2560, 1440,
+        );
+        ctrl.apply_command_to_scene(
+            &json!({"type":"computer.ink","tool":"arrow","color":"cyan","size":4.0,"points":["1058,245","1113,207"]}),
+            Some("explicit_arrow"), 1280, 720, 0, 0, 2560, 1440,
         );
         {
             let s = ctrl.scene.lock().unwrap();
-            match (&s.primitives[1], &s.primitives[2]) {
+            match (&s.primitives[1], &s.primitives[2], &s.primitives[3], &s.primitives[4]) {
                 (
-                    DrawPrimitive::Polyline { arrowhead: a1, .. },
-                    DrawPrimitive::Polyline { arrowhead: a2, .. },
+                    DrawPrimitive::Polyline { arrowhead: a_shaft, .. },
+                    DrawPrimitive::Polyline { arrowhead: a_b1, .. },
+                    DrawPrimitive::Polyline { arrowhead: a_b2, .. },
+                    DrawPrimitive::Polyline { arrowhead: a_exp, .. },
                 ) => {
-                    assert!(*a1, "2-point angled pen callout must render an arrowhead");
-                    assert!(!*a2, "multi-point freehand pen stroke must remain plain ink");
+                    assert!(!*a_shaft, "pen shaft must not get duplicate synthetic arrowhead");
+                    assert!(!*a_b1, "pen barb 1 must not get backward synthetic arrowhead");
+                    assert!(!*a_b2, "pen barb 2 must not get backward synthetic arrowhead");
+                    assert!(*a_exp, "explicit tool=arrow must still render an arrowhead");
                 }
-                _ => panic!("expected two polylines"),
+                _ => panic!("expected four polylines"),
             }
         }
 
