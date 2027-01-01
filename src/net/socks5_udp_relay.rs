@@ -24,6 +24,38 @@ const MAX_RELAYED_CANDIDATES: usize = 4;
 const MAX_CLIENT_CHANNELS_PER_ENDPOINT: usize = 8;
 const IO_POLL_TIMEOUT: Duration = Duration::from_millis(120);
 const SOCKS5_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 4 MiB kernel UDP socket buffers prevent Windows' default 64 KiB `SO_RCVBUF`/`SO_SNDBUF`
+/// from silently dropping packets during 50–120 KiB H.264 IDR keyframe + SCTP microbursts
+/// (which otherwise trigger 1/sec PLI storms and starve 48 kHz Opus voice RTP).
+const UDP_SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
+
+#[cfg(windows)]
+fn tune_udp_socket_buffers(sock: &UdpSocket, buf_bytes: i32) {
+    use std::os::windows::io::AsRawSocket;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const i8,
+            optlen: i32,
+        ) -> i32;
+    }
+    let raw = sock.as_raw_socket() as usize;
+    let val = buf_bytes;
+    let optlen = std::mem::size_of::<i32>() as i32;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&val as *const i32).cast(), optlen);
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&val as *const i32).cast(), optlen);
+    }
+}
+
+#[cfg(not(windows))]
+fn tune_udp_socket_buffers(_sock: &UdpSocket, _buf_bytes: i32) {}
 
 #[derive(Clone, Debug)]
 struct Socks5Auth {
@@ -146,6 +178,7 @@ impl Socks5UdpRelay {
                 Ok(SocketAddr::V4(v4)) => v4,
                 _ => continue,
             };
+            tune_udp_socket_buffers(&local_sock, UDP_SOCKET_BUF_BYTES);
             let _ = local_sock.set_read_timeout(Some(IO_POLL_TIMEOUT));
 
             let stop_c = stop_flag.clone();
@@ -325,6 +358,7 @@ fn open_client_channel(
     };
     let upstream_udp =
         UdpSocket::bind(bind_addr).map_err(|e| format!("bind upstream UDP: {}", e))?;
+    tune_udp_socket_buffers(&upstream_udp, UDP_SOCKET_BUF_BYTES);
     let _ = upstream_udp.set_read_timeout(Some(IO_POLL_TIMEOUT));
 
     let upstream_reader = upstream_udp
@@ -601,6 +635,41 @@ pub fn rewrite_answer_sdp_for_relay(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[cfg(windows)]
+    #[test]
+    fn test_tune_udp_socket_buffers_enlarges_above_default_64kib() {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut i8,
+                optlen: *mut i32,
+            ) -> i32;
+        }
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind test udp");
+        tune_udp_socket_buffers(&sock, UDP_SOCKET_BUF_BYTES);
+        let raw = sock.as_raw_socket() as usize;
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            let mut val: i32 = 0;
+            let mut len: i32 = std::mem::size_of::<i32>() as i32;
+            let rc = unsafe {
+                getsockopt(raw, SOL_SOCKET, opt, (&mut val as *mut i32).cast(), &mut len)
+            };
+            assert_eq!(rc, 0);
+            assert!(
+                val >= 1024 * 1024,
+                "expected UDP buffer >= 1 MiB after tuning, got {}",
+                val
+            );
+        }
+    }
 
     #[test]
     fn test_parse_socks5_udp_payload_ipv4_domain_and_frag_rejection() {

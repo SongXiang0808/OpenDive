@@ -39,13 +39,15 @@ use uuid::Uuid;
 
 const OFFICIAL_SKYDIVE_USER_VERSION: i64 = 4;
 
-const CHUNK_BYTES: usize = 32 * 1024;
+/// WebRTC SCTP safe message chunk size (16 KiB keeps each binary history frame to ~14 UDP
+/// datagrams instead of 28, avoiding all-or-nothing SCTP stalls on lossy / high-RTT proxies).
+const CHUNK_BYTES: usize = 16 * 1024;
 const PAGE_ITEMS: usize = 200;
 /// Maximum pages streamed per `gzip-binary-v1` `memory.history.request` (`100 * 200 = 20,000` items).
 const MAX_STREAM_PAGES: u64 = 100;
-/// Wire-size cap on compressed history stream (~1.5 MiB gzip -> ~8,000–15,000 newest items,
-/// covering 10–20+ recent sessions while completing in ~1–2s over WebRTC SCTP without stalling).
-const MAX_STREAM_GZIP_BYTES: usize = 1536 * 1024;
+/// Wire-size cap on compressed history stream (~768 KiB gzip -> ~4,000–6,000 newest items,
+/// covering 10–20+ recent sessions while draining EOF cleanly in ~1–3s even on 200ms+ RTT nodes).
+const MAX_STREAM_GZIP_BYTES: usize = 768 * 1024;
 const DEFAULT_MAX_HISTORY_BYTES: usize = 128 << 20;
 const MAX_LEGACY_JSON_BYTES: usize = 32 << 20;
 const MAX_SNAPSHOT_BYTES: usize = 7 << 20;

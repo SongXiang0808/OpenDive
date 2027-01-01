@@ -975,9 +975,12 @@ fn official_ffmpeg_gop(fps: u32) -> u32 {
 
 const DLL_RTC_MAX_BITRATE_BPS: i32 = 2_000_000;
 const DLL_MF_DEFAULT_BPS: u32 = 950_000;
-const DLL_MF_MIN_BPS: u32 = 300_000;
+/// Low enough to honor 150–200 kbps BWE on congested/high-RTT proxies without starving Opus voice or SCTP.
+const DLL_MF_MIN_BPS: u32 = 160_000;
 const DLL_MF_MAX_BPS: u32 = 1_500_000;
-const DLL_PLI_COOLDOWN_MS: u64 = 750;
+/// Minimum interval between forced PLI IDR keyframes so high-RTT (150–250 ms) proxies finish
+/// delivering & decoding an IDR before honoring another PLI, breaking 1-PLI/sec burst storms.
+const DLL_PLI_COOLDOWN_MS: u64 = 1500;
 
 /// Returns `true` when an RTCP PLI request should trigger a forced IDR frame.
 /// Enforces a minimum cooldown after the previous IDR so duplicate in-flight PLIs
@@ -2273,9 +2276,9 @@ mod tests {
     fn test_adaptive_dll_bitrate_bounds_and_congestion_response() {
         // BWE=0 keeps current target unchanged
         assert_eq!(compute_adaptive_dll_bitrate(0, 950_000), 950_000);
-        // Severe congestion drops quickly to 80% of BWE (floored at 300 kbps)
+        // Severe congestion drops quickly to 80% of BWE (floored at 160 kbps)
         assert_eq!(compute_adaptive_dll_bitrate(500_000, 950_000), 400_000);
-        assert_eq!(compute_adaptive_dll_bitrate(150_000, 950_000), 300_000);
+        assert_eq!(compute_adaptive_dll_bitrate(150_000, 950_000), 160_000);
         // High BWE caps safely at 1,500 kbps (never explodes to 4–5 Mbps)
         assert_eq!(compute_adaptive_dll_bitrate(5_000_000, 950_000), 1_500_000);
         // Small upward jitter within hysteresis threshold does not thrash encoder
@@ -2287,9 +2290,9 @@ mod tests {
         assert!(!should_honor_pli(false, None));
         assert!(should_honor_pli(true, None));
         assert!(!should_honor_pli(true, Some(125)));
-        assert!(!should_honor_pli(true, Some(749)));
-        assert!(should_honor_pli(true, Some(750)));
+        assert!(!should_honor_pli(true, Some(1499)));
         assert!(should_honor_pli(true, Some(1500)));
+        assert!(should_honor_pli(true, Some(2200)));
     }
 }
 

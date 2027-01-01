@@ -633,12 +633,13 @@ fn test_should_warn_dc_stall_thresholds() {
     ));
 }
 
-const HISTORY_DC_HIGH_WATER_BYTES: u64 = 64 * 1024;
+const HISTORY_DC_HIGH_WATER_BYTES: u64 = 192 * 1024;
 const HISTORY_MAX_CHUNKS_PER_TICK: usize = 2;
 const SESSION_CREATED_TIMEOUT_SECS: u64 = 15;
 
 /// Pure pacing gate for streaming `gzip-binary-v1` task history chunks into SCTP without
-/// saturating high-RTT / proxied UDP tunnels (`dc_buf` stays <= 64 KiB and <= 2 chunks per 20 ms tick).
+/// saturating high-RTT / proxied UDP tunnels (`dc_buf` stays <= 192 KiB and <= 2 chunks per 20 ms tick,
+/// giving ~12 x 16 KiB chunks of BDP headroom so 200ms+ RTT links drain smoothly without stalling).
 fn history_pump_allows_next(
     buffered_bytes: u64,
     next_chunk_bytes: usize,
@@ -4642,15 +4643,15 @@ fn review_current(turn:u64,now:u64,generation:u64,current:u64,age:Duration,idle:
 
 #[test]
 fn test_history_pump_throttle_bounds_sctp_burst() {
-    // First chunk always allowed when SCTP buffer is empty (even if > 64 KiB)
-    assert!(history_pump_allows_next(0, 80 * 1024, 0));
-    // Second 22 KiB chunk fits within 64 KiB window
-    assert!(history_pump_allows_next(22 * 1024, 22 * 1024, 1));
+    // First chunk always allowed when SCTP buffer is empty (even if larger than high-water)
+    assert!(history_pump_allows_next(0, 220 * 1024, 0));
+    // Second 16 KiB chunk fits within 192 KiB window
+    assert!(history_pump_allows_next(16 * 1024, 16 * 1024, 1));
     // Per-tick cap blocks 3rd chunk in the same 20 ms tick
-    assert!(!history_pump_allows_next(44 * 1024, 10 * 1024, 2));
-    // High-water 64 KiB cap blocks chunk that would push buffer over 64 KiB
-    assert!(!history_pump_allows_next(50 * 1024, 22 * 1024, 0));
-    assert!(history_pump_allows_next(40 * 1024, 22 * 1024, 0));
+    assert!(!history_pump_allows_next(32 * 1024, 16 * 1024, 2));
+    // High-water 192 KiB cap blocks chunk that would push buffer over 192 KiB
+    assert!(!history_pump_allows_next(180 * 1024, 16 * 1024, 0));
+    assert!(history_pump_allows_next(176 * 1024, 16 * 1024, 0));
 }
 
 #[test]
