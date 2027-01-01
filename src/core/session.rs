@@ -633,20 +633,141 @@ fn test_should_warn_dc_stall_thresholds() {
     ));
 }
 
-const HISTORY_DC_HIGH_WATER_BYTES: u64 = 512 * 1024;
+const HISTORY_DC_HIGH_WATER_BYTES: u64 = 64 * 1024;
+const HISTORY_MAX_CHUNKS_PER_TICK: usize = 2;
+const SESSION_CREATED_TIMEOUT_SECS: u64 = 15;
+
+/// Pure pacing gate for streaming `gzip-binary-v1` task history chunks into SCTP without
+/// saturating high-RTT / proxied UDP tunnels (`dc_buf` stays <= 64 KiB and <= 2 chunks per 20 ms tick).
+fn history_pump_allows_next(
+    buffered_bytes: u64,
+    next_chunk_bytes: usize,
+    sent_this_tick: usize,
+) -> bool {
+    if sent_this_tick >= HISTORY_MAX_CHUNKS_PER_TICK {
+        return false;
+    }
+    if buffered_bytes == 0 && sent_this_tick == 0 {
+        return true;
+    }
+    buffered_bytes.saturating_add(next_chunk_bytes as u64) <= HISTORY_DC_HIGH_WATER_BYTES
+}
+
+/// Extracts concise, deduplicated ICE remote endpoints (`"<proto> <ip>:<port> (<typ>)"`) from an SDP.
+fn summarize_sdp_ice_candidates(sdp: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("a=candidate:") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let proto = parts[2].to_ascii_lowercase();
+        let ip = parts[4];
+        let port = parts[5];
+        let typ = parts
+            .windows(2)
+            .find(|w| w[0].eq_ignore_ascii_case("typ"))
+            .map(|w| w[1])
+            .unwrap_or("?");
+        let entry = format!("{} {}:{} ({})", proto, ip, port, typ);
+        if !out.contains(&entry) {
+            out.push(entry);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        let mut conn_ip: Option<&str> = None;
+        let mut media_port: Option<&str> = None;
+        for line in sdp.lines() {
+            let trimmed = line.trim();
+            if conn_ip.is_none() {
+                if let Some(rest) = trimmed.strip_prefix("c=IN ") {
+                    let mut it = rest.split_whitespace();
+                    let _fam = it.next();
+                    if let Some(ip) = it.next() {
+                        if ip != "0.0.0.0" && ip != "::" {
+                            conn_ip = Some(ip);
+                        }
+                    }
+                }
+            }
+            if media_port.is_none() && trimmed.starts_with("m=") {
+                if let Some(p) = trimmed.split_whitespace().nth(1) {
+                    if p != "0" && p != "9" {
+                        media_port = Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(ip) = conn_ip {
+            let port = media_port.unwrap_or("?");
+            out.push(format!("c-line {}:{}", ip, port));
+        }
+    }
+    out
+}
+
+fn summarize_offer_ice_counts(sdp: &str) -> String {
+    let (mut v4, mut v6, mut udp, mut tcp, mut host, mut srflx, mut relay) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for line in sdp.lines() {
+        let Some(rest) = line.trim().strip_prefix("a=candidate:") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        if parts[2].eq_ignore_ascii_case("udp") {
+            udp += 1;
+        } else if parts[2].eq_ignore_ascii_case("tcp") {
+            tcp += 1;
+        }
+        if parts[4].contains(':') {
+            v6 += 1;
+        } else {
+            v4 += 1;
+        }
+        if let Some(typ) = parts
+            .windows(2)
+            .find(|w| w[0].eq_ignore_ascii_case("typ"))
+            .map(|w| w[1])
+        {
+            if typ.eq_ignore_ascii_case("host") {
+                host += 1;
+            } else if typ.eq_ignore_ascii_case("srflx") {
+                srflx += 1;
+            } else if typ.eq_ignore_ascii_case("relay") {
+                relay += 1;
+            }
+        }
+    }
+    format!(
+        "v4={} v6={} udp={} tcp={} host={} srflx={} relay={}",
+        v4, v6, udp, tcp, host, srflx, relay
+    )
+}
 
 /// Pumps queued binary `gzip-binary-v1` history frames (including the trailing 24-byte EOF frame)
-/// into the WebRTC DataChannel while keeping SCTP buffered bytes below `HISTORY_DC_HIGH_WATER_BYTES`.
+/// into the WebRTC DataChannel while keeping SCTP buffered bytes below `HISTORY_DC_HIGH_WATER_BYTES`
+/// and limiting per-tick bursts so proxied UDP tunnels do not saturate or starve control traffic.
 /// Returns `true` if every attempted send succeeded (`false` if a DataChannel send failed).
 fn pump_history_frames(queue: &mut VecDeque<Vec<u8>>, rtc: &RtcPeer) -> bool {
     let mut all_ok = true;
+    let mut sent_this_tick: usize = 0;
+    let mut est_buffered = rtc.dc_buffered_bytes();
     while let Some(front) = queue.front() {
-        let buffered = rtc.dc_buffered_bytes();
-        // Always let the very first frame through when buffer is empty; once above 512 KiB,
-        // yield back to the tokio event loop so SCTP drains smoothly without stalling control traffic.
-        if buffered >= HISTORY_DC_HIGH_WATER_BYTES {
+        let live_buffered = rtc.dc_buffered_bytes().max(est_buffered);
+        if !history_pump_allows_next(live_buffered, front.len(), sent_this_tick) {
             break;
         }
+        let chunk_len = front.len() as u64;
         let ok = rtc.send_binary(front);
         queue.pop_front();
         if !ok {
@@ -654,6 +775,8 @@ fn pump_history_frames(queue: &mut VecDeque<Vec<u8>>, rtc: &RtcPeer) -> bool {
             queue.clear();
             break;
         }
+        sent_this_tick += 1;
+        est_buffered = live_buffered.saturating_add(chunk_len);
     }
     all_ok
 }
@@ -1048,9 +1171,13 @@ pub async fn run_session(
         }
     };
     let cand_count = offer_sdp.matches("a=candidate:").count();
+    let offer_ice_summary = summarize_offer_ice_counts(&offer_sdp);
     logx::info(
         "RTC",
-        &format!("Gathered offer ({} ICE candidates)", cand_count),
+        &format!(
+            "Gathered offer ({} ICE candidates: {})",
+            cand_count, offer_ice_summary
+        ),
     );
     if let Some(ref rec) = recorder {
         rec.record_event(
@@ -1322,6 +1449,15 @@ pub async fn run_session(
         }
     };
 
+    let remote_ice = summarize_sdp_ice_candidates(&answer.sdp);
+    logx::info(
+        "RTC",
+        &format!(
+            "Answer SDP remote ICE (session={}, candidates=[{}])",
+            answer.session_id.as_deref().unwrap_or("?"),
+            remote_ice.join(", ")
+        ),
+    );
     if let Some(ref rec) = recorder {
         rec.update_meta(answer.session_id.clone(), Some(active_acct_label.clone()));
         rec.record_event(
@@ -1330,6 +1466,7 @@ pub async fn run_session(
                 "session_id": answer.session_id,
                 "account": active_acct_label,
                 "sdp_bytes": answer.sdp.len(),
+                "remote_ice": remote_ice,
             }),
         );
     }
@@ -1348,7 +1485,7 @@ pub async fn run_session(
         return summary;
     }
 
-    // Wait for WebRTC DataChannel session.created (up to 12s)
+    // Wait for WebRTC DataChannel session.created (up to SESSION_CREATED_TIMEOUT_SECS)
     let mut session_id = answer.session_id.clone();
     let mut session_created = false;
     let mut memory_draft: Option<String> = None;
@@ -1364,7 +1501,8 @@ pub async fn run_session(
     let mut ready_ack_seen=false;
     let mut frame_authority=None;
     let mut roi_authority=None;
-    let deadline_sc = Instant::now() + Duration::from_secs(12);
+    let handshake_started = Instant::now();
+    let deadline_sc = handshake_started + Duration::from_secs(SESSION_CREATED_TIMEOUT_SECS);
     while !session_created && Instant::now() < deadline_sc && !stop_flag.load(Ordering::Relaxed) {
         match tokio::time::timeout(Duration::from_millis(100), rtc_rx.recv()).await {
             Ok(Some(RtcEvent::DataMessage(txt))) => {
@@ -1538,9 +1676,46 @@ pub async fn run_session(
         }
     }
     if !session_created {
-        let msg = "Timed out waiting for session.created".to_string();
+        let elapsed_ms = handshake_started.elapsed().as_millis();
+        let pc_conn = rtc.shared().pc_connected.load(Ordering::Relaxed);
+        let dc_open = rtc.shared().dc_open.load(Ordering::Relaxed);
+        if stop_flag.load(Ordering::Relaxed) {
+            logx::info(
+                "RTC",
+                &format!(
+                    "Cancelled while waiting for session.created after {}ms (session={}, pc_connected={}, dc_open={})",
+                    elapsed_ms,
+                    session_id.as_deref().unwrap_or("?"),
+                    pc_conn,
+                    dc_open
+                ),
+            );
+            emit(UiEvent::Finished("Cancelled".to_string()));
+            shared_state.set_live_status("Idle", None, None);
+            return summary;
+        }
+        let msg = format!(
+            "Timed out waiting for session.created after {}ms (session={}, pc_connected={}, dc_open={}, remote_ice=[{}])",
+            elapsed_ms,
+            session_id.as_deref().unwrap_or("?"),
+            pc_conn,
+            dc_open,
+            remote_ice.join(", ")
+        );
         logx::warn("RTC", &msg);
-        if cfg.interactive && !is_custom_webrtc && !stop_flag.load(Ordering::Relaxed) {
+        if let Some(ref rec) = recorder {
+            rec.record_event(
+                "rtc.handshake_timeout",
+                json!({
+                    "elapsed_ms": elapsed_ms as u64,
+                    "session_id": session_id,
+                    "pc_connected": pc_conn,
+                    "dc_open": dc_open,
+                    "remote_ice": remote_ice,
+                }),
+            );
+        }
+        if cfg.interactive && !is_custom_webrtc {
             shared_state.set_live_status("Reconnecting", Some(active_acct_label), None);
             emit(UiEvent::AutoReconnect("握手超时，正在自动重连…".to_string()));
         } else {
@@ -4431,4 +4606,43 @@ fn review_current(turn:u64,now:u64,generation:u64,current:u64,age:Duration,idle:
  assert!(!review_current(1,1,0,1,Duration::ZERO,true));
  assert!(!review_current(1,1,0,0,Duration::from_secs(45),true));
  assert!(!review_current(1,1,0,0,Duration::ZERO,false));
+}
+
+#[test]
+fn test_history_pump_throttle_bounds_sctp_burst() {
+    // First chunk always allowed when SCTP buffer is empty (even if > 64 KiB)
+    assert!(history_pump_allows_next(0, 80 * 1024, 0));
+    // Second 22 KiB chunk fits within 64 KiB window
+    assert!(history_pump_allows_next(22 * 1024, 22 * 1024, 1));
+    // Per-tick cap blocks 3rd chunk in the same 20 ms tick
+    assert!(!history_pump_allows_next(44 * 1024, 10 * 1024, 2));
+    // High-water 64 KiB cap blocks chunk that would push buffer over 64 KiB
+    assert!(!history_pump_allows_next(50 * 1024, 22 * 1024, 0));
+    assert!(history_pump_allows_next(40 * 1024, 22 * 1024, 0));
+}
+
+#[test]
+fn test_summarize_sdp_ice_candidates_extracts_udp_tcp_and_dedups() {
+    let sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=candidate:1 1 UDP 2122260223 162.159.207.11 54321 typ host\r\n\
+a=candidate:1 1 UDP 2122260223 162.159.207.11 54321 typ host\r\n\
+a=candidate:2 1 TCP 1518280447 162.159.207.11 443 typ host tcptype passive\r\n\
+a=candidate:3 1 udp 1686052607 2001:db8::1 50000 typ srflx\r\n";
+    let list = summarize_sdp_ice_candidates(sdp);
+    assert_eq!(
+        list,
+        vec![
+            "udp 162.159.207.11:54321 (host)".to_string(),
+            "tcp 162.159.207.11:443 (host)".to_string(),
+            "udp 2001:db8::1:50000 (srflx)".to_string(),
+        ]
+    );
+    let summary = summarize_offer_ice_counts(sdp);
+    assert_eq!(
+        summary,
+        "v4=3 v6=1 udp=3 tcp=1 host=3 srflx=1 relay=0"
+    );
 }
