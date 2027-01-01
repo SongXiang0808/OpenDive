@@ -260,6 +260,7 @@ pub const COINIT_MULTITHREADED: DWORD = 0x0;
 pub const CLSCTX_ALL: DWORD = 23;
 pub const E_CAPTURE: UINT = 1;
 pub const E_CONSOLE: UINT = 0;
+pub const E_COMMUNICATIONS: UINT = 2;
 pub const AUDCLNT_SHAREMODE_SHARED: UINT = 0;
 pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: DWORD = 0x0004_0000;
 pub const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: DWORD = 0x8000_0000;
@@ -346,6 +347,9 @@ pub struct IMMDeviceVtbl {
     pub AddRef: *const c_void,
     pub Release: unsafe extern "system" fn(*mut IMMDevice) -> u32,
     pub Activate: unsafe extern "system" fn(*mut IMMDevice, *const GUID, DWORD, *mut c_void, *mut *mut c_void) -> i32,
+    pub OpenPropertyStore: *const c_void,
+    pub GetId: unsafe extern "system" fn(*mut IMMDevice, *mut *mut u16) -> i32,
+    pub GetState: unsafe extern "system" fn(*mut IMMDevice, *mut DWORD) -> i32,
 }
 
 #[repr(C)]

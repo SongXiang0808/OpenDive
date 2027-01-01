@@ -1405,7 +1405,11 @@ impl D2dSurface {
         }
     }
 
-    /// Draws DirectWrite grayscale anti-aliased text inside `(x, y, w, h)`.
+/// `D2D1_DRAW_TEXT_OPTIONS_CLIP (0x2) | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT (0x4)`:
+/// enables full-color Windows `Segoe UI Emoji` (COLRv1 / COLRv0) glyph rendering alongside clipping.
+const D2D1_DRAW_TEXT_OPTIONS_CLIP_COLOR: u32 = 0x0000_0002 | 0x0000_0004;
+
+    /// Draws DirectWrite anti-aliased text (including full-color emoji) inside `(x, y, w, h)`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
@@ -1444,7 +1448,7 @@ impl D2dSurface {
                 Point2F { x, y },
                 layout,
                 self.solid_brush,
-                0x0000_0002, // D2D1_DRAW_TEXT_OPTIONS_CLIP
+                Self::D2D1_DRAW_TEXT_OPTIONS_CLIP_COLOR,
             );
             com_release(layout);
         }
@@ -1536,7 +1540,13 @@ impl D2dSurface {
                 *mut c_void,
                 u32,
             ) = std::mem::transmute(vtbl_slot(self.rt, 28));
-            f_draw(self.rt, Point2F { x, y }, layout, brush, 0x0000_0002);
+            f_draw(
+                self.rt,
+                Point2F { x, y },
+                layout,
+                brush,
+                Self::D2D1_DRAW_TEXT_OPTIONS_CLIP_COLOR,
+            );
             com_release(brush);
             com_release(layout);
         }
@@ -1940,6 +1950,46 @@ mod tests {
             non_zero > 5_000,
             "expected Direct2D to rasterize pill + blossom + text + stroke, got {} lit px",
             non_zero
+        );
+    }
+
+    #[test]
+    fn d2d_surface_renders_full_color_emoji() {
+        let mut surf = D2dSurface::new(96, 96).expect("Direct2D + DirectWrite init");
+        surf.begin_draw().expect("begin_draw");
+        surf.draw_text(
+            "😄",
+            8.0,
+            8.0,
+            80.0,
+            80.0,
+            48.0,
+            400,
+            ColorF::rgba(20, 20, 20, 1.0),
+            TextAlign::Center,
+            ParagraphAlign::Center,
+            false,
+            false,
+        );
+        surf.end_draw().expect("end_draw");
+
+        // Full-color Segoe UI Emoji produces vivid chromatic pixels (yellow face: R & G >> B),
+        // whereas monochrome fallback produces only grayscale pixels (R == G == B).
+        let chromatic_px = surf
+            .pixels()
+            .iter()
+            .filter(|&&p| {
+                let a = (p >> 24) & 0xFF;
+                let r = (p >> 16) & 0xFF;
+                let g = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
+                a > 120 && (r.abs_diff(b) >= 40 || g.abs_diff(b) >= 40)
+            })
+            .count();
+        assert!(
+            chromatic_px > 100,
+            "expected full-color emoji pixels with D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, got only {} chromatic px",
+            chromatic_px
         );
     }
 

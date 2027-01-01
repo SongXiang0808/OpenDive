@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 1;
@@ -92,51 +93,92 @@ impl Drop for MicStreamer {
     }
 }
 
-/// Official `Skydive.exe`-aligned WASAPI Shared-Mode 48 kHz Microphone Capture (`IAudioClient` + `IAudioCaptureClient`).
-/// Captures hardware-native `48,000 Hz` IEEE float32 (or Kaiser-sinc resampled `48,000 Hz` float32 via `AudioDG`),
-/// preserving full `0–20 kHz` sibilant bandwidth without legacy 1995 `wdmaud.drv` `WAVE_MAPPER` muffling.
-fn try_run_wasapi_capture(
-    rtc: Arc<RtcPeer>,
-    mic_enabled: Arc<AtomicBool>,
-    mic_level: Arc<AtomicU32>,
-    stop_flag: Arc<AtomicBool>,
-    recorder: Option<Arc<SessionRecorder>>,
-    observation:Arc<MicObservation>,
-) -> bool {
-    unsafe {
-        let hr_co = win32::CoInitializeEx(ptr::null_mut(), win32::COINIT_MULTITHREADED);
-        let need_uninit = hr_co == 0 || hr_co == 1; // S_OK or S_FALSE
+const WASAPI_STALL_REOPEN_MS: u64 = 1800;
+const WASAPI_UNMUTE_STALE_MS: u64 = 400;
+const WASAPI_DEVICE_POLL_MS: u64 = 500;
 
-        let mut enum_ptr: *mut win32::IMMDeviceEnumerator = ptr::null_mut();
-        let hr = win32::CoCreateInstance(
-            &win32::CLSID_MMDEVICE_ENUMERATOR,
-            ptr::null_mut(),
-            win32::CLSCTX_ALL,
-            &win32::IID_IMMDEVICE_ENUMERATOR,
-            (&mut enum_ptr as *mut *mut win32::IMMDeviceEnumerator).cast(),
-        );
-        if hr < 0 || enum_ptr.is_null() {
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+/// Pure decision helper for when an active WASAPI microphone stream must tear down and
+/// re-open the current Windows default capture endpoint.
+fn wasapi_should_reopen(
+    last_hr: i32,
+    active_dev_id: Option<&str>,
+    current_default_dev_id: Option<&str>,
+    since_last_packet_ms: u64,
+    just_unmuted: bool,
+) -> Option<&'static str> {
+    if last_hr < 0 {
+        return Some("com_error");
+    }
+    if let (Some(cur), Some(act)) = (current_default_dev_id, active_dev_id) {
+        if cur != act {
+            return Some("default_device_changed");
         }
+    }
+    if just_unmuted && since_last_packet_ms >= WASAPI_UNMUTE_STALE_MS {
+        return Some("unmuted_while_stale");
+    }
+    if since_last_packet_ms >= WASAPI_STALL_REOPEN_MS {
+        return Some("capture_stalled");
+    }
+    None
+}
 
+unsafe fn query_device_id(dev_ptr: *mut win32::IMMDevice) -> Option<String> {
+    if dev_ptr.is_null() {
+        return None;
+    }
+    let mut id_w: *mut u16 = ptr::null_mut();
+    let hr = ((*(*dev_ptr).lpVtbl).GetId)(dev_ptr, &mut id_w);
+    if hr < 0 || id_w.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 1024 && *id_w.add(len) != 0 {
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(id_w, len));
+    win32::CoTaskMemFree(id_w.cast());
+    (!s.is_empty()).then_some(s)
+}
+
+unsafe fn get_default_capture_device(
+    enum_ptr: *mut win32::IMMDeviceEnumerator,
+) -> Option<(*mut win32::IMMDevice, Option<String>)> {
+    for role in [win32::E_CONSOLE, win32::E_COMMUNICATIONS] {
         let mut dev_ptr: *mut win32::IMMDevice = ptr::null_mut();
         let hr = ((*(*enum_ptr).lpVtbl).GetDefaultAudioEndpoint)(
             enum_ptr,
             win32::E_CAPTURE,
-            win32::E_CONSOLE,
+            role,
             &mut dev_ptr,
         );
-        ((*(*enum_ptr).lpVtbl).Release)(enum_ptr);
-        if hr < 0 || dev_ptr.is_null() {
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+        if hr >= 0 && !dev_ptr.is_null() {
+            let id = query_device_id(dev_ptr);
+            return Some((dev_ptr, id));
         }
+    }
+    None
+}
 
+unsafe fn get_default_capture_device_id(enum_ptr: *mut win32::IMMDeviceEnumerator) -> Option<String> {
+    let (dev_ptr, id) = get_default_capture_device(enum_ptr)?;
+    ((*(*dev_ptr).lpVtbl).Release)(dev_ptr);
+    id
+}
+
+struct WasapiCaptureHandle {
+    client_ptr: *mut win32::IAudioClient,
+    cap_ptr: *mut win32::IAudioCaptureClient,
+    event: win32::HANDLE,
+    dev_id: Option<String>,
+    hw_sr: u32,
+    hw_ch: u16,
+    hw_bits: u16,
+}
+
+impl WasapiCaptureHandle {
+    unsafe fn open(enum_ptr: *mut win32::IMMDeviceEnumerator) -> Option<Self> {
+        let (dev_ptr, dev_id) = get_default_capture_device(enum_ptr)?;
         let mut client_ptr: *mut win32::IAudioClient = ptr::null_mut();
         let hr = ((*(*dev_ptr).lpVtbl).Activate)(
             dev_ptr,
@@ -147,10 +189,7 @@ fn try_run_wasapi_capture(
         );
         ((*(*dev_ptr).lpVtbl).Release)(dev_ptr);
         if hr < 0 || client_ptr.is_null() {
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+            return None;
         }
 
         let mut mix_ptr: *mut win32::WAVEFORMATEX = ptr::null_mut();
@@ -168,10 +207,7 @@ fn try_run_wasapi_capture(
         let event = win32::CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
         if event.is_null() {
             ((*(*client_ptr).lpVtbl).Release)(client_ptr);
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+            return None;
         }
 
         // Request 48,000 Hz mono IEEE Float32 (4 bytes/sample) with WASAPI high-quality SRC if needed
@@ -200,19 +236,13 @@ fn try_run_wasapi_capture(
         if hr < 0 {
             win32::CloseHandle(event);
             ((*(*client_ptr).lpVtbl).Release)(client_ptr);
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+            return None;
         }
 
         if ((*(*client_ptr).lpVtbl).SetEventHandle)(client_ptr, event) < 0 {
             win32::CloseHandle(event);
             ((*(*client_ptr).lpVtbl).Release)(client_ptr);
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+            return None;
         }
 
         let mut cap_ptr: *mut win32::IAudioCaptureClient = ptr::null_mut();
@@ -224,120 +254,247 @@ fn try_run_wasapi_capture(
         if hr < 0 || cap_ptr.is_null() {
             win32::CloseHandle(event);
             ((*(*client_ptr).lpVtbl).Release)(client_ptr);
-            if need_uninit {
-                win32::CoUninitialize();
-            }
-            return false;
+            return None;
         }
 
         if ((*(*client_ptr).lpVtbl).Start)(client_ptr) < 0 {
             ((*(*cap_ptr).lpVtbl).Release)(cap_ptr);
             win32::CloseHandle(event);
             ((*(*client_ptr).lpVtbl).Release)(client_ptr);
+            return None;
+        }
+
+        Some(Self {
+            client_ptr,
+            cap_ptr,
+            event,
+            dev_id,
+            hw_sr,
+            hw_ch,
+            hw_bits,
+        })
+    }
+
+    unsafe fn close(self) {
+        let _ = ((*(*self.client_ptr).lpVtbl).Stop)(self.client_ptr);
+        let _ = ((*(*self.client_ptr).lpVtbl).Reset)(self.client_ptr);
+        ((*(*self.cap_ptr).lpVtbl).Release)(self.cap_ptr);
+        win32::CloseHandle(self.event);
+        ((*(*self.client_ptr).lpVtbl).Release)(self.client_ptr);
+    }
+}
+
+/// Official `Skydive.exe`-aligned WASAPI Shared-Mode 48 kHz Microphone Capture (`IAudioClient` + `IAudioCaptureClient`).
+/// Captures hardware-native `48,000 Hz` IEEE float32 (or Kaiser-sinc resampled `48,000 Hz` float32 via `AudioDG`),
+/// preserving full `0–20 kHz` sibilant bandwidth without legacy 1995 `wdmaud.drv` `WAVE_MAPPER` muffling.
+/// Automatically hot-switches when the Windows default microphone changes and self-heals on
+/// `AUDCLNT_E_DEVICE_INVALIDATED` or stalled capture drivers.
+fn try_run_wasapi_capture(
+    rtc: Arc<RtcPeer>,
+    mic_enabled: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    recorder: Option<Arc<SessionRecorder>>,
+    observation: Arc<MicObservation>,
+) -> bool {
+    unsafe {
+        let hr_co = win32::CoInitializeEx(ptr::null_mut(), win32::COINIT_MULTITHREADED);
+        let need_uninit = hr_co == 0 || hr_co == 1; // S_OK or S_FALSE
+
+        let mut enum_ptr: *mut win32::IMMDeviceEnumerator = ptr::null_mut();
+        let hr = win32::CoCreateInstance(
+            &win32::CLSID_MMDEVICE_ENUMERATOR,
+            ptr::null_mut(),
+            win32::CLSCTX_ALL,
+            &win32::IID_IMMDEVICE_ENUMERATOR,
+            (&mut enum_ptr as *mut *mut win32::IMMDeviceEnumerator).cast(),
+        );
+        if hr < 0 || enum_ptr.is_null() {
             if need_uninit {
                 win32::CoUninitialize();
             }
             return false;
         }
 
-        logx::info(
-            "AUDIO",
-            &format!(
-                "WASAPI shared-mode capture active (hw={}Hz/{}ch/{}bit -> 48kHz float32 -> 960 PCM16 / 20ms)",
-                hw_sr, hw_ch, hw_bits
-            ),
-        );
-
-        let mut fifo: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 4);
-        let mut agc_gain = 1.0f32;
-        let mut prev_in = 0.0f32;
-        let mut smoothed = 0.0f32;
+        let mut ever_opened = false;
+        let mut reopen_count: u32 = 0;
         let mut pushed_frames: u64 = 0;
+        let mut prev_mic_enabled = mic_enabled.load(Ordering::Relaxed);
 
         while !stop_flag.load(Ordering::Relaxed) {
-            win32::WaitForSingleObject(event, 35);
-            let mut pkt_frames: u32 = 0;
-            while ((*(*cap_ptr).lpVtbl).GetNextPacketSize)(cap_ptr, &mut pkt_frames) >= 0
-                && pkt_frames > 0
-            {
-                let mut data_ptr: *mut u8 = ptr::null_mut();
-                let mut num_frames: u32 = 0;
-                let mut buf_flags: u32 = 0;
-                let hr_b = ((*(*cap_ptr).lpVtbl).GetBuffer)(
-                    cap_ptr,
-                    &mut data_ptr,
-                    &mut num_frames,
-                    &mut buf_flags,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                if hr_b < 0 {
-                    break;
-                }
-                let n = num_frames as usize;
-                if (buf_flags & win32::AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
-                    fifo.extend(std::iter::repeat_n(0i16, n));
-                } else {
-                    let floats = std::slice::from_raw_parts(data_ptr.cast::<f32>(), n);
-                    for &fv in floats {
-                        let s = (fv.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-                        fifo.push(s);
+            let Some(handle) = WasapiCaptureHandle::open(enum_ptr) else {
+                if !ever_opened {
+                    ((*(*enum_ptr).lpVtbl).Release)(enum_ptr);
+                    if need_uninit {
+                        win32::CoUninitialize();
                     }
+                    return false;
                 }
-                let _ = ((*(*cap_ptr).lpVtbl).ReleaseBuffer)(cap_ptr, num_frames);
-            }
+                mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(350));
+                continue;
+            };
 
-            while fifo.len() >= CHUNK_SAMPLES {
-                let mut chunk: [i16; CHUNK_SAMPLES] = [0i16; CHUNK_SAMPLES];
-                chunk.copy_from_slice(&fifo[..CHUNK_SAMPLES]);
-                fifo.drain(..CHUNK_SAMPLES);
-                observation.captured_20ms_frames.fetch_add(1,Ordering::Relaxed);
+            ever_opened = true;
+            let dev_short = handle
+                .dev_id
+                .as_deref()
+                .map(|s| s.chars().rev().take(16).collect::<String>().chars().rev().collect::<String>())
+                .unwrap_or_else(|| "default".to_string());
+            logx::info(
+                "AUDIO",
+                &format!(
+                    "WASAPI shared-mode capture {} (dev=..{}, hw={}Hz/{}ch/{}bit -> 48kHz float32 -> 960 PCM16 / 20ms)",
+                    if reopen_count == 0 { "active" } else { "recovered/hot-switched" },
+                    dev_short,
+                    handle.hw_sr,
+                    handle.hw_ch,
+                    handle.hw_bits
+                ),
+            );
 
-                if mic_enabled.load(Ordering::Relaxed) {
-                    condition_mic_pcm16_48k(&mut chunk, &mut agc_gain, &mut prev_in);
-                    let rms = compute_rms_norm(&chunk);
-                    observation.enabled(rms);
-                    smoothed = smoothed * 0.65 + rms * 0.35;
-                    mic_level.store(smoothed.to_bits(), Ordering::Relaxed);
-                    if let Some(ref rec) = recorder {
-                        rec.record_audio_pcm(&chunk, false, rms);
+            let mut fifo: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 4);
+            let mut agc_gain = 1.0f32;
+            let mut prev_in = 0.0f32;
+            let mut smoothed = 0.0f32;
+            let mut last_packet_at = Instant::now();
+            let mut last_dev_poll = Instant::now();
+            let mut reopen_reason: Option<(&'static str, i32)> = None;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                win32::WaitForSingleObject(handle.event, 35);
+                let mut pkt_frames: u32 = 0;
+                let mut last_hr: i32 = 0;
+                loop {
+                    let hr_sz =
+                        ((*(*handle.cap_ptr).lpVtbl).GetNextPacketSize)(handle.cap_ptr, &mut pkt_frames);
+                    if hr_sz < 0 {
+                        last_hr = hr_sz;
+                        break;
                     }
-                    let ready=rtc.audio_ready();let queued=ready&&rtc.push_audio_pcm16_48k_mono(&chunk);observation.queue_result(ready,queued);
-                    if queued {
-                        pushed_frames += 1;
-                        if pushed_frames == 1 {
-                            logx::info(
-                                "AUDIO",
-                                "First 20ms WASAPI 48kHz audio frame (960 samples) queued to WebRTC",
-                            );
+                    if pkt_frames == 0 {
+                        break;
+                    }
+                    let mut data_ptr: *mut u8 = ptr::null_mut();
+                    let mut num_frames: u32 = 0;
+                    let mut buf_flags: u32 = 0;
+                    let hr_b = ((*(*handle.cap_ptr).lpVtbl).GetBuffer)(
+                        handle.cap_ptr,
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut buf_flags,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                    if hr_b < 0 {
+                        last_hr = hr_b;
+                        break;
+                    }
+                    last_packet_at = Instant::now();
+                    let n = num_frames as usize;
+                    if (buf_flags & win32::AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
+                        fifo.extend(std::iter::repeat_n(0i16, n));
+                    } else {
+                        let floats = std::slice::from_raw_parts(data_ptr.cast::<f32>(), n);
+                        for &fv in floats {
+                            let s = (fv.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                            fifo.push(s);
                         }
                     }
-                } else {
-                    observation.muted_20ms_frames.fetch_add(1,Ordering::Relaxed);
-                    let silent = [0i16; CHUNK_SAMPLES];
-                    if let Some(ref rec) = recorder {
-                        rec.record_audio_pcm(&silent, true, 0.0);
+                    let hr_rel = ((*(*handle.cap_ptr).lpVtbl).ReleaseBuffer)(handle.cap_ptr, num_frames);
+                    if hr_rel < 0 {
+                        last_hr = hr_rel;
+                        break;
                     }
-                    smoothed *= 0.8;
-                    mic_level.store(smoothed.to_bits(), Ordering::Relaxed);
+                }
+
+                let cur_mic_enabled = mic_enabled.load(Ordering::Relaxed);
+                let just_unmuted = cur_mic_enabled && !prev_mic_enabled;
+                prev_mic_enabled = cur_mic_enabled;
+
+                while fifo.len() >= CHUNK_SAMPLES {
+                    let mut chunk: [i16; CHUNK_SAMPLES] = [0i16; CHUNK_SAMPLES];
+                    chunk.copy_from_slice(&fifo[..CHUNK_SAMPLES]);
+                    fifo.drain(..CHUNK_SAMPLES);
+                    observation.captured_20ms_frames.fetch_add(1, Ordering::Relaxed);
+
+                    if cur_mic_enabled {
+                        condition_mic_pcm16_48k(&mut chunk, &mut agc_gain, &mut prev_in);
+                        let rms = compute_rms_norm(&chunk);
+                        observation.enabled(rms);
+                        smoothed = smoothed * 0.65 + rms * 0.35;
+                        mic_level.store(smoothed.to_bits(), Ordering::Relaxed);
+                        if let Some(ref rec) = recorder {
+                            rec.record_audio_pcm(&chunk, false, rms);
+                        }
+                        let ready = rtc.audio_ready();
+                        let queued = ready && rtc.push_audio_pcm16_48k_mono(&chunk);
+                        observation.queue_result(ready, queued);
+                        if queued {
+                            pushed_frames += 1;
+                            if pushed_frames == 1 {
+                                logx::info(
+                                    "AUDIO",
+                                    "First 20ms WASAPI 48kHz audio frame (960 samples) queued to WebRTC",
+                                );
+                            }
+                        }
+                    } else {
+                        observation.muted_20ms_frames.fetch_add(1, Ordering::Relaxed);
+                        let silent = [0i16; CHUNK_SAMPLES];
+                        if let Some(ref rec) = recorder {
+                            rec.record_audio_pcm(&silent, true, 0.0);
+                        }
+                        smoothed *= 0.8;
+                        mic_level.store(smoothed.to_bits(), Ordering::Relaxed);
+                    }
+                }
+
+                let polled_dev_id = if last_dev_poll.elapsed() >= Duration::from_millis(WASAPI_DEVICE_POLL_MS) {
+                    last_dev_poll = Instant::now();
+                    get_default_capture_device_id(enum_ptr)
+                } else {
+                    None
+                };
+                if let Some(reason) = wasapi_should_reopen(
+                    last_hr,
+                    handle.dev_id.as_deref(),
+                    polled_dev_id.as_deref(),
+                    last_packet_at.elapsed().as_millis() as u64,
+                    just_unmuted,
+                ) {
+                    reopen_reason = Some((reason, last_hr));
+                    break;
+                }
+            }
+
+            handle.close();
+            if let Some((reason, hr_err)) = reopen_reason {
+                reopen_count = reopen_count.saturating_add(1);
+                mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                logx::warn(
+                    "AUDIO",
+                    &format!(
+                        "WASAPI microphone re-opening (reason={}, hr=0x{:08x}, reopen=#{})",
+                        reason, hr_err as u32, reopen_count
+                    ),
+                );
+                if !stop_flag.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(120));
                 }
             }
         }
 
         mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
-        let _ = ((*(*client_ptr).lpVtbl).Stop)(client_ptr);
-        let _ = ((*(*client_ptr).lpVtbl).Reset)(client_ptr);
-        ((*(*cap_ptr).lpVtbl).Release)(cap_ptr);
-        win32::CloseHandle(event);
-        ((*(*client_ptr).lpVtbl).Release)(client_ptr);
+        ((*(*enum_ptr).lpVtbl).Release)(enum_ptr);
         if need_uninit {
             win32::CoUninitialize();
         }
         logx::info(
             "AUDIO",
             &format!(
-                "WASAPI microphone capture stopped (queued {} x 20ms frames)",
-                pushed_frames
+                "WASAPI microphone capture stopped (queued {} x 20ms frames, reopens={})",
+                pushed_frames, reopen_count
             ),
         );
         true
@@ -890,6 +1047,39 @@ mod tests {
         assert_eq!((s.rms_nonzero_frames,s.rms_ge_005_frames,s.rms_ge_015_frames,s.rms_milli_sum),(3,3,2,126));
         assert_eq!((s.capture_not_ready_frames,s.capture_queue_rejected_frames,s.capture_queued_frames),(1,1,2));
     }
+    #[test]
+    fn test_wasapi_reopen_triggers_on_error_device_switch_stall_and_stale_unmute() {
+        // Healthy stream stays open
+        assert_eq!(
+            wasapi_should_reopen(0, Some("dev_A"), Some("dev_A"), 20, false),
+            None
+        );
+        assert_eq!(
+            wasapi_should_reopen(0, Some("dev_A"), None, 100, true),
+            None
+        );
+        // COM error (e.g. AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004) triggers immediate reopen
+        assert_eq!(
+            wasapi_should_reopen(0x8889_0004u32 as i32, Some("dev_A"), Some("dev_A"), 0, false),
+            Some("com_error")
+        );
+        // Windows default mic switched from dev_A -> dev_B triggers immediate hot-swap
+        assert_eq!(
+            wasapi_should_reopen(0, Some("dev_A"), Some("dev_B"), 20, false),
+            Some("default_device_changed")
+        );
+        // Unmuting while capture stream hasn't delivered a packet for >= 400ms forces reopen
+        assert_eq!(
+            wasapi_should_reopen(0, Some("dev_A"), Some("dev_A"), 450, true),
+            Some("unmuted_while_stale")
+        );
+        // Silent driver stall >= 1.8s triggers automatic self-healing reopen
+        assert_eq!(
+            wasapi_should_reopen(0, Some("dev_A"), Some("dev_A"), 1850, false),
+            Some("capture_stalled")
+        );
+    }
+
     #[test]
     fn test_downsample_and_wav_header() {
         let src_48k = vec![1000i16; 960];
