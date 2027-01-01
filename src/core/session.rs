@@ -1477,7 +1477,31 @@ pub async fn run_session(
         shared_state.set_live_status("Idle",None,None);
         return summary;
     }
-    if let Err(e) = rtc.set_answer_sdp(&answer.sdp) {
+
+    let proxylane_hooked = crate::core::proxy::is_proxylane_injected();
+    let _socks5_udp_relay = if !rtc.is_rust() {
+        if proxylane_hooked {
+            logx::warn(
+                "RTC",
+                "ProxyLaneHook64.dll detected in process! ProxyLane's UDP hook rewrites recvfrom source addresses and breaks WebRTC ICE; launch OpenDive directly (without ProxyLane) to use OpenDive's built-in SOCKS5 UDP relay.",
+            );
+            None
+        } else {
+            crate::net::socks5_udp_relay::Socks5UdpRelay::try_start(
+                proxy_override.as_deref(),
+                &offer_sdp,
+                &answer.sdp,
+            )
+        }
+    } else {
+        None
+    };
+    let effective_answer_sdp = _socks5_udp_relay
+        .as_ref()
+        .map(|r| r.rewritten_answer_sdp())
+        .unwrap_or(&answer.sdp);
+
+    if let Err(e) = rtc.set_answer_sdp(effective_answer_sdp) {
         logx::error("RTC", &e);
         emit(UiEvent::Error(e.clone()));
         shared_state.set_live_status("Error", Some(active_acct_label), None);
@@ -1716,6 +1740,14 @@ pub async fn run_session(
             );
         }
         if cfg.interactive && !is_custom_webrtc {
+            if proxylane_hooked {
+                let hint = "检测到 ProxyLane 注入导致 WebRTC UDP 源地址错乱；请退出后直接双击运行 opendive.exe（已内置直连 Clash SOCKS5 UDP，不再需要 ProxyLane）".to_string();
+                logx::warn("RTC", &hint);
+                emit(UiEvent::Error(hint.clone()));
+                shared_state.set_live_status("Error", Some(active_acct_label), None);
+                summary.error = Some(hint);
+                return summary;
+            }
             shared_state.set_live_status("Reconnecting", Some(active_acct_label), None);
             emit(UiEvent::AutoReconnect("握手超时，正在自动重连…".to_string()));
         } else {

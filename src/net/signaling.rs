@@ -62,10 +62,17 @@ pub fn build_route_plan(proxy_override: Option<&str>) -> Vec<RoutePlan> {
             ),
         );
         if live {
+            if proxy::is_proxylane_injected() {
+                return vec![
+                    ("direct-v4", None, 4.0, 12, false),
+                    (px.source, Some(px.url.clone()), 10.0, 20, false),
+                    ("proxy-h1-fallback", Some(px.url.clone()), 12.0, 25, true),
+                ];
+            }
             return vec![
+                (px.source, Some(px.url.clone()), 8.0, 18, false),
+                ("proxy-h1-fallback", Some(px.url.clone()), 10.0, 22, true),
                 ("direct-v4", None, 4.0, 12, false),
-                (px.source, Some(px.url.clone()), 10.0, 20, false),
-                ("proxy-h1-fallback", Some(px.url.clone()), 12.0, 25, true),
             ];
         }
         return vec![

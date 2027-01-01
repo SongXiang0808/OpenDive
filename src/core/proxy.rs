@@ -6,6 +6,84 @@
 use crate::platform::win32;
 use std::ptr;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// Returns `true` when external Winsock hook DLLs from ProxyLane (`ProxyLaneHook64.dll` /
+/// `ProxyLaneHook32.dll`) are currently injected into this process.
+pub fn is_proxylane_injected() -> bool {
+    unsafe {
+        let h64 = win32::GetModuleHandleW(win32::wide("ProxyLaneHook64.dll").as_ptr());
+        if !h64.is_null() {
+            return true;
+        }
+        let h32 = win32::GetModuleHandleW(win32::wide("ProxyLaneHook32.dll").as_ptr());
+        !h32.is_null()
+    }
+}
+
+/// Parses a proxy URL (`http://127.0.0.1:7897`, `socks5h://user:pass@127.0.0.1:7897`,
+/// or `127.0.0.1:7897`) into `(host, port, optional credentials)`.
+pub fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let (auth_part, host_port) = match authority.rsplit_once('@') {
+        Some((a, hp)) => (Some(a), hp),
+        None => (None, authority),
+    };
+    let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        (h, p)
+    } else {
+        host_port.rsplit_once(':')?
+    };
+    let port = port_str.parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let (username, password) = match auth_part {
+        Some(a) if !a.is_empty() => match a.split_once(':') {
+            Some((u, p)) => (Some(u.to_string()), Some(p.to_string())),
+            None => (Some(a.to_string()), None),
+        },
+        _ => (None, None),
+    };
+    Some(ProxyEndpoint {
+        host: host.to_string(),
+        port,
+        username,
+        password,
+    })
+}
+
+/// Resolves the active proxy endpoint from explicit `proxy_override` (honoring `"direct"`/`"none"`)
+/// or automatic environment / Windows system proxy detection.
+pub fn resolve_proxy_endpoint(proxy_override: Option<&str>) -> Option<ProxyEndpoint> {
+    if let Some(ov) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_proxy_endpoint(ov);
+    }
+    let detected = detect_proxy()?;
+    parse_proxy_endpoint(&detected.url)
+}
+
 #[derive(Clone, Debug)]
 pub struct DetectedProxy {
     pub url: String,
@@ -189,5 +267,29 @@ mod tests {
             parse_proxy_server_string("socks=127.0.0.1:1080"),
             Some("socks5h://127.0.0.1:1080".to_string())
         );
+    }
+
+    #[test]
+    fn test_parse_proxy_endpoint_extracts_host_port_and_auth() {
+        assert_eq!(
+            parse_proxy_endpoint("http://127.0.0.1:7897"),
+            Some(ProxyEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 7897,
+                username: None,
+                password: None,
+            })
+        );
+        assert_eq!(
+            parse_proxy_endpoint("socks5h://alice:secret@127.0.0.1:1080/"),
+            Some(ProxyEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: Some("alice".to_string()),
+                password: Some("secret".to_string()),
+            })
+        );
+        assert_eq!(parse_proxy_endpoint("direct"), None);
+        assert_eq!(parse_proxy_endpoint("none"), None);
     }
 }
