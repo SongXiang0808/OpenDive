@@ -536,6 +536,104 @@ fn remove_sqlite_files(db_path: &Path) -> bool {
     removed_main
 }
 
+fn is_chunk_object(obj: &Value) -> bool {
+    let Some(map) = obj.as_object() else {
+        return false;
+    };
+    let has_index = map.get("index").or_else(|| map.get("chunk_index")).is_some();
+    let has_count = map.get("count").or_else(|| map.get("chunk_count")).is_some();
+    let has_data = map.get("data").or_else(|| map.get("payload")).is_some();
+    has_index && has_count && has_data
+}
+
+fn extract_chunk_payload(event: &Value) -> Option<&Value> {
+    if let Some(c) = event.get("chunk").filter(|v| v.is_object()) {
+        return Some(c);
+    }
+    if let Some(c) = event.get("update_chunk").filter(|v| v.is_object()) {
+        return Some(c);
+    }
+    if let Some(u) = event.get("update") {
+        if let Some(c) = u.get("chunk").filter(|v| v.is_object()) {
+            return Some(c);
+        }
+        if is_chunk_object(u) {
+            return Some(u);
+        }
+    }
+    if is_chunk_object(event) {
+        return Some(event);
+    }
+    None
+}
+
+fn extract_update_payload(event: &Value) -> &Value {
+    if let Some(u) = event.get("update").filter(|v| v.is_object()) {
+        return u;
+    }
+    if event.get("update_id").is_some() {
+        return event;
+    }
+    &event["update"]
+}
+
+fn non_secret_object_keys(v: &Value) -> Vec<&str> {
+    let Some(map) = v.as_object() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&str> = map
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| {
+            !k.is_empty()
+                && k.len() <= 48
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        })
+        .take(24)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Formats a strictly non-secret structural summary (field names and lengths only)
+/// for diagnostic logging when a `memory.*` event fails validation.
+pub fn describe_memory_event_shape(event: &Value) -> String {
+    let top = non_secret_object_keys(event);
+    let mut parts = vec![format!("keys=[{}]", top.join(","))];
+    if let Some(u) = event.get("update") {
+        if u.is_object() {
+            parts.push(format!("update_keys=[{}]", non_secret_object_keys(u).join(",")));
+        } else {
+            parts.push(format!("update_type={}", json_kind_name(u)));
+        }
+    }
+    if let Some(c) = extract_chunk_payload(event) {
+        parts.push(format!("chunk_keys=[{}]", non_secret_object_keys(c).join(",")));
+        if let Some(idx) = c.get("index").or_else(|| c.get("chunk_index")).and_then(|v| v.as_u64()) {
+            parts.push(format!("idx={}", idx));
+        }
+        if let Some(cnt) = c.get("count").or_else(|| c.get("chunk_count")).and_then(|v| v.as_u64()) {
+            parts.push(format!("cnt={}", cnt));
+        }
+        if let Some(len) = c.get("data").or_else(|| c.get("payload")).and_then(|v| v.as_str()).map(|s| s.len()) {
+            parts.push(format!("data_len={}", len));
+        }
+    }
+    parts.join(" ")
+}
+
+fn json_kind_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Produces a strictly non-secret structural metadata summary of an incoming `memory.*` event
 /// for debug recording (`events.jsonl`). Never includes `ciphertext`, prompts, titles, or file data.
 pub fn summarize_memory_event(event: &Value) -> Value {
@@ -548,7 +646,18 @@ pub fn summarize_memory_event(event: &Value) -> Value {
     };
     match ev_type {
         "memory.update" => {
-            let u = &event["update"];
+            if let Some(c) = extract_chunk_payload(event) {
+                return json!({
+                    "type": "memory.update",
+                    "memory_redacted": true,
+                    "is_chunk": true,
+                    "keys": non_secret_object_keys(event),
+                    "index": c.get("index").or_else(|| c.get("chunk_index")).and_then(|v| v.as_u64()),
+                    "count": c.get("count").or_else(|| c.get("chunk_count")).and_then(|v| v.as_u64()),
+                    "data_len": c.get("data").or_else(|| c.get("payload")).and_then(|v| v.as_str()).map(|s| s.len()),
+                });
+            }
+            let u = extract_update_payload(event);
             let item_types: Vec<&str> = u
                 .get("upsert_items")
                 .and_then(|v| v.as_array())
@@ -569,10 +678,11 @@ pub fn summarize_memory_event(event: &Value) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
-            json!({
+            let base_revision = u.get("base_revision").and_then(|v| v.as_u64());
+            let mut summary = json!({
                 "type": "memory.update",
                 "memory_redacted": true,
-                "base_revision": u.get("base_revision").and_then(|v| v.as_u64()),
+                "base_revision": base_revision,
                 "upsert_tasks": arr_len(u, "upsert_tasks"),
                 "delete_tasks": arr_len(u, "delete_task_ids"),
                 "upsert_files": arr_len(u, "upsert_files"),
@@ -583,15 +693,23 @@ pub fn summarize_memory_event(event: &Value) -> Value {
                 "has_attachments": u.get("attachments").is_some_and(|a| !a.is_null()),
                 "has_origin_event_id": u.get("origin_event_id").is_some_and(|x| !x.is_null()),
                 "last_item_sequence": u.get("last_item_sequence").and_then(|v| v.as_u64()),
-            })
+            });
+            if base_revision.is_none() {
+                summary["keys"] = json!(non_secret_object_keys(event));
+                if u.is_object() {
+                    summary["update_keys"] = json!(non_secret_object_keys(u));
+                }
+            }
+            summary
         }
         "memory.update.chunk" => {
-            let c = &event["chunk"];
+            let c = extract_chunk_payload(event).unwrap_or(&event["chunk"]);
             json!({
                 "type": "memory.update.chunk",
                 "memory_redacted": true,
-                "index": c.get("index").and_then(|v| v.as_u64()),
-                "count": c.get("count").and_then(|v| v.as_u64()),
+                "index": c.get("index").or_else(|| c.get("chunk_index")).and_then(|v| v.as_u64()),
+                "count": c.get("count").or_else(|| c.get("chunk_count")).and_then(|v| v.as_u64()),
+                "data_len": c.get("data").or_else(|| c.get("payload")).and_then(|v| v.as_str()).map(|s| s.len()),
             })
         }
         "memory.history.request" => json!({
@@ -1558,15 +1676,27 @@ impl TaskMemorySession {
                 return Ok(MemoryHandleResult::default());
             }
             "memory.update" => {
-                if self.parts.is_some() {
-                    return Err("Received memory.update while chunked update is incomplete".to_string());
+                if let Some(chunk) = extract_chunk_payload(event) {
+                    match self.assemble_chunk(chunk)? {
+                        Some(v) => v,
+                        None => return Ok(MemoryHandleResult::default()),
+                    }
+                } else {
+                    if self.parts.is_some() {
+                        return Err(
+                            "Received memory.update while chunked update is incomplete".to_string()
+                        );
+                    }
+                    extract_update_payload(event).clone()
                 }
-                event["update"].clone()
             }
-            "memory.update.chunk" => match self.assemble_chunk(&event["chunk"])? {
-                Some(v) => v,
-                None => return Ok(MemoryHandleResult::default()),
-            },
+            "memory.update.chunk" => {
+                let chunk = extract_chunk_payload(event).unwrap_or(&event["chunk"]);
+                match self.assemble_chunk(chunk)? {
+                    Some(v) => v,
+                    None => return Ok(MemoryHandleResult::default()),
+                }
+            }
             "memory.history.request" => {
                 if self.archive.revision == 0 && self.archive.item_count == 0 {
                     if self.pending_request.is_some() {
@@ -1758,9 +1888,22 @@ impl TaskMemorySession {
     }
 
     fn assemble_chunk_inner(&mut self, c: &Value) -> Result<Option<Value>, String> {
-        let id = req_str(c, "update_id")?;
-        let index = req_u64(c, "index")?;
-        let count = req_u64(c, "count")?;
+        let id = c
+            .get("update_id")
+            .or_else(|| c.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Missing or invalid string field 'update_id'".to_string())?;
+        let index = c
+            .get("index")
+            .or_else(|| c.get("chunk_index"))
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Missing or invalid integer field 'index'".to_string())?;
+        let count = c
+            .get("count")
+            .or_else(|| c.get("chunk_count"))
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Missing or invalid integer field 'count'".to_string())?;
         if !(1..=1024).contains(&count) || index >= count {
             return Err("Invalid memory.update.chunk index/count".to_string());
         }
@@ -1782,11 +1925,17 @@ impl TaskMemorySession {
         if p.id != id || p.next != index || p.count != count {
             return Err("Out-of-order memory.update.chunk".to_string());
         }
-        let b64 = c["data"]
-            .as_str()
-            .filter(|s| s.len() <= 65536)
+        let raw_data = c
+            .get("data")
+            .or_else(|| c.get("payload"))
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= 262_144)
             .ok_or_else(|| "Invalid memory chunk base64 data".to_string())?;
-        let decoded = base64_decode(b64)?;
+        let encoding = c.get("encoding").and_then(|v| v.as_str()).unwrap_or("base64");
+        let decoded = match encoding {
+            "utf-8" | "utf8" | "plain" | "json" => raw_data.as_bytes().to_vec(),
+            _ => base64_decode(raw_data)?,
+        };
         if p.data.len().saturating_add(decoded.len()) > MAX_SNAPSHOT_BYTES {
             return Err("Chunked memory update exceeds 7 MiB".to_string());
         }
@@ -5188,5 +5337,129 @@ mod tests {
             open_ms,
             commit_with_backup_ms
         );
+    }
+
+    #[test]
+    fn memory_update_with_inline_chunk_and_flat_variants_commit_cleanly() {
+        let dir = temp_dir();
+        let key = "a".repeat(64);
+        let mut sess = TaskMemorySession::open(&dir, &key).unwrap();
+
+        // 1. `"type": "memory.update"` carrying `"chunk": {update_id, index, count, data}`
+        let full_u1 = serde_json::to_vec(&json!({
+            "update_id": "upd_chunk_wrapped",
+            "base_revision": 0,
+            "upsert_tasks": [{"id": 1, "state": "active", "title": "search old memory"}],
+            "upsert_items": [{
+                "id": "item_c1",
+                "type": "command_result",
+                "created": now_unix_secs() as f64,
+                "expires_at": (now_unix_secs() + 86_400) as f64,
+                "ciphertext": "secret_payload_must_never_leak"
+            }]
+        }))
+        .unwrap();
+        let mid1 = full_u1.len() / 2;
+        let ev1_a = json!({
+            "type": "memory.update",
+            "chunk": {
+                "update_id": "upd_chunk_wrapped",
+                "index": 0,
+                "count": 2,
+                "data": base64_encode(&full_u1[..mid1]),
+            }
+        });
+        let ev1_b = json!({
+            "type": "memory.update",
+            "chunk": {
+                "update_id": "upd_chunk_wrapped",
+                "index": 1,
+                "count": 2,
+                "data": base64_encode(&full_u1[mid1..]),
+            }
+        });
+        let sum1 = summarize_memory_event(&ev1_a);
+        assert_eq!(sum1["is_chunk"], true);
+        assert_eq!(sum1["index"], 0);
+        assert_eq!(sum1["count"], 2);
+        assert!(!sum1.to_string().contains("secret_payload"));
+
+        let r1a = sess.handle_event(&ev1_a).unwrap();
+        assert!(r1a.outbound.is_empty());
+        assert_eq!(r1a.committed_revision, None);
+
+        let r1b = sess.handle_event(&ev1_b).unwrap();
+        assert_eq!(r1b.committed_revision, Some(1));
+        assert_eq!(r1b.outbound.len(), 1);
+        match &r1b.outbound[0] {
+            MemoryOutbound::Json(ack) => {
+                assert_eq!(ack["type"], "memory.updated");
+                assert_eq!(ack["update_id"], "upd_chunk_wrapped");
+                assert_eq!(ack["revision"], 1);
+            }
+            _ => panic!("Expected JSON memory.updated ACK"),
+        }
+
+        // 2. `"type": "memory.update"` with flat top-level `chunk_index` / `chunk_count` / `data`
+        let full_u2 = serde_json::to_vec(&json!({
+            "update_id": "upd_chunk_flat",
+            "base_revision": 1,
+            "upsert_items": [{
+                "id": "item_c2",
+                "type": "reasoning",
+                "created": now_unix_secs() as f64,
+                "expires_at": (now_unix_secs() + 86_400) as f64,
+                "ciphertext": "secret_flat_payload"
+            }]
+        }))
+        .unwrap();
+        let mid2 = full_u2.len() / 2;
+        let ev2_a = json!({
+            "type": "memory.update",
+            "update_id": "upd_chunk_flat",
+            "chunk_index": 0,
+            "chunk_count": 2,
+            "data": base64_encode(&full_u2[..mid2]),
+        });
+        let ev2_b = json!({
+            "type": "memory.update",
+            "update_id": "upd_chunk_flat",
+            "chunk_index": 1,
+            "chunk_count": 2,
+            "data": base64_encode(&full_u2[mid2..]),
+        });
+        assert!(sess.handle_event(&ev2_a).unwrap().outbound.is_empty());
+        let r2b = sess.handle_event(&ev2_b).unwrap();
+        assert_eq!(r2b.committed_revision, Some(2));
+
+        // 3. Flat unchunked `"type": "memory.update"` without `"update"` wrapper
+        let ev3 = json!({
+            "type": "memory.update",
+            "update_id": "upd_flat_direct",
+            "base_revision": 2,
+            "upsert_items": [{
+                "id": "item_c3",
+                "type": "reasoning",
+                "created": now_unix_secs() as f64,
+                "expires_at": (now_unix_secs() + 86_400) as f64,
+                "ciphertext": "secret_direct_payload"
+            }]
+        });
+        let r3 = sess.handle_event(&ev3).unwrap();
+        assert_eq!(r3.committed_revision, Some(3));
+        assert!(sess.contains_item_for_test("item_c1"));
+        assert!(sess.contains_item_for_test("item_c2"));
+        assert!(sess.contains_item_for_test("item_c3"));
+
+        // 4. Non-secret diagnostic shape formatting never exposes values
+        let shape = describe_memory_event_shape(&ev1_a);
+        assert!(shape.contains("keys=[chunk,type]"));
+        assert!(shape.contains("idx=0"));
+        assert!(shape.contains("cnt=2"));
+        assert!(!shape.contains("upd_chunk_wrapped"));
+        assert!(!shape.contains("secret"));
+
+        drop(sess);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -445,6 +445,7 @@ fn event_counts_as_model_activity(ev_type: &str, v: &Value) -> bool {
             if let Some(items) = v
                 .get("update")
                 .and_then(|u| u.get("upsert_items"))
+                .or_else(|| v.get("upsert_items"))
                 .and_then(|a| a.as_array())
             {
                 if !items.is_empty()
@@ -1576,7 +1577,15 @@ pub async fn run_session(
                                         }
                                     }
                                     Err(e) => {
-                                        logx::warn("MEM", &format!("{} handling error: {}", k, e));
+                                        logx::warn(
+                                            "MEM",
+                                            &format!(
+                                                "{} handling error: {} ({})",
+                                                k,
+                                                e,
+                                                task_memory::describe_memory_event_shape(&v)
+                                            ),
+                                        );
                                     }
                                 }
                             }
@@ -2938,7 +2947,12 @@ pub async fn run_session(
                                             Err(e) => {
                                                 logx::warn(
                                                     "MEM",
-                                                    &format!("{} handling error: {}", k, e),
+                                                    &format!(
+                                                        "{} handling error: {} ({})",
+                                                        k,
+                                                        e,
+                                                        task_memory::describe_memory_event_shape(&v)
+                                                    ),
                                                 );
                                             }
                                         }
