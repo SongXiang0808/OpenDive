@@ -957,7 +957,12 @@ impl AppState {
         let switched = {
             let mut store = self.shared.store.lock().unwrap();
             let inherit = store.settings().inherit_memory_on_switch;
-            store.switch_active(account_id).map(|a| (a.display_name(), inherit))
+            store.switch_active(account_id).map(|a| {
+                let lbl = store
+                    .display_label_for(&a.id)
+                    .unwrap_or_else(|| a.display_name());
+                (lbl, inherit)
+            })
         };
         match switched {
             Ok((label, inherit)) => {
@@ -999,8 +1004,7 @@ impl AppState {
             let store = self.shared.store.lock().unwrap();
             let lbl = store
                 .effective_active_id()
-                .and_then(|id| store.get_account(&id))
-                .map(|a| a.display_name())
+                .and_then(|id| store.display_label_for(&id))
                 .unwrap_or_else(|| "当前账号".to_string());
             (lbl, store.settings().inherit_memory_on_switch)
         };

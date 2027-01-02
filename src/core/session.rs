@@ -328,8 +328,13 @@ fn prepare_official_offer(
     };
 
     // Cross-account plaintext task inheritance: when running under a different account that does
-    // not own the primary memory archive, attach a read-only digest of the source account's newest
-    // & unfinished plaintext tasks into standing context (without touching or poisoning its DB).
+    // not own the primary memory archive:
+    //   1) Automatically seed all missing plaintext `tasks` into the target account's isolated
+    //      SQLite WAL (read-only from source, never touching `primary.sqlite3` or foreign ciphertext),
+    //      so Skydive's native `tasks` tool can search all historical tasks directly!
+    //   2) Also inject a compact recent-tasks digest into standing context so the model knows
+    //      recent work immediately without needing a tool call first.
+    let mut opened_mem = opened_mem;
     let using_official_db = opened_mem.as_ref().is_some_and(|m| m.is_official_shared());
     let mut combined_standing: Option<String> = standing_context
         .map(str::trim)
@@ -344,15 +349,39 @@ fn prepare_official_offer(
             cfg.official_skydive_db_path.as_deref(),
             cfg.official_skydive_account_key.as_deref(),
         ) {
+            if let Some(ref mut mem) = opened_mem {
+                match mem.sync_plaintext_tasks_from_source(&source_db) {
+                    Ok(n) if n > 0 => {
+                        logx::info(
+                            "MEM",
+                            &format!(
+                                "Auto-seeded {} plaintext task(s) from {} natively into target account SQLite WAL (total_tasks={}, rev={})",
+                                n,
+                                source_label,
+                                mem.task_count(),
+                                mem.revision(),
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        logx::warn(
+                            "MEM",
+                            &format!("Native plaintext task seeding skipped ({}): {}", source_label, e),
+                        );
+                    }
+                }
+            }
             if let Some((brief, count)) =
-                task_memory::build_cross_account_task_brief(&source_db, &source_label, 40, 3800)
+                task_memory::build_cross_account_task_brief(&source_db, &source_label, 25, 2800)
             {
                 logx::info(
                     "MEM",
                     &format!(
-                        "Cross-account memory inheritance active: injected {} plaintext task(s) from {} (current_rev={})",
+                        "Cross-account memory inheritance active: injected {} recent task(s) into context from {} (native_tasks={}, rev={})",
                         count,
                         source_label,
+                        opened_mem.as_ref().map(|m| m.task_count()).unwrap_or(0),
                         opened_mem.as_ref().map(|m| m.revision()).unwrap_or(0),
                     ),
                 );

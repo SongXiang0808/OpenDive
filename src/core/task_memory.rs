@@ -1569,7 +1569,9 @@ impl ArchiveState {
             "items": [],
         });
         if let Some(last) = self.recent.back() {
-            snap["last_update_id"] = json!(last.id);
+            if !last.id.starts_with("opendive_seed_") {
+                snap["last_update_id"] = json!(last.id);
+            }
         }
         let encoded = serde_json::to_vec(&snap)
             .map_err(|e| format!("Failed serializing state_snapshot: {}", e))?;
@@ -2036,6 +2038,197 @@ impl TaskMemorySession {
 
     pub fn item_count(&self) -> usize {
         self.archive.item_count
+    }
+
+    /// Automatically seeds missing plaintext `tasks` records from another account's SQLite archive
+    /// (read-only) into this isolated OpenDive SQLite WAL store so the switched account natively
+    /// sees all historical task titles/requests via Skydive's built-in `tasks` tool.
+    ///
+    /// Safety invariants:
+    /// - Refuses to mutate `OfficialSkydiveV4` (never writes foreign data into official `primary.sqlite3`).
+    /// - Never overwrites existing task IDs in the target account (preserves local `files`/`history` refs).
+    /// - Never copies `files.ciphertext` or `history_items.ciphertext` (strictly workspace-scoped by OpenAI).
+    /// - Reconciles any `active`/`queued` tasks into `done` (`reason="paused"`, `hidden=false`).
+    pub fn sync_plaintext_tasks_from_source(&mut self, source_db: &Path) -> Result<usize, String> {
+        if self.is_official_shared() {
+            return Ok(0);
+        }
+        let meta = fs::symlink_metadata(source_db)
+            .map_err(|e| format!("Source memory archive not accessible: {}", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing to read non-regular source memory archive".to_string());
+        }
+        let src_conn = SqliteConn::open_ro(source_db)?;
+        let mut st = src_conn.prepare("SELECT record FROM tasks")?;
+
+        let now_ts = now_unix_f64();
+        let mut candidates: Vec<(u64, Value, String, f64)> = Vec::new();
+        while st.step()? == StepResult::Row {
+            let bytes = st.col_blob(0);
+            let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(tid) = v.get("id").and_then(|x| x.as_u64()).filter(|&id| id > 0) else {
+                continue;
+            };
+            if self.archive.tasks.contains_key(&tid) {
+                continue;
+            }
+            // Reconcile open tasks so the new workspace never stalls waiting on a foreign active task.
+            if matches!(v["state"].as_str(), Some("active" | "queued")) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("state".to_string(), json!("done"));
+                    obj.insert("reason".to_string(), json!("paused"));
+                    obj.insert("hidden".to_string(), json!(false));
+                    obj.insert("changed".to_string(), json!(now_ts));
+                    let has_act = obj.get("activated").is_some_and(|x| !x.is_null());
+                    let has_deact = obj.get("deactivated").is_some_and(|x| !x.is_null());
+                    if has_act && !has_deact {
+                        obj.insert("deactivated".to_string(), json!(now_ts));
+                    }
+                }
+            }
+            let ts = v
+                .get("changed")
+                .and_then(|x| x.as_f64())
+                .filter(|&c| c > 0.0)
+                .or_else(|| v.get("created").and_then(|x| x.as_f64()))
+                .unwrap_or(0.0);
+            let Ok(encoded) = serde_json::to_string(&v) else {
+                continue;
+            };
+            candidates.push((tid, v, encoded, ts));
+        }
+        drop(st);
+        drop(src_conn);
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        // Newest tasks first so if an archive ever approaches the 5.5 MiB snapshot safety ceiling,
+        // the most recent tasks are always prioritized.
+        candidates.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
+
+        let base_bytes = self
+            .archive
+            .snapshot()
+            .ok()
+            .and_then(|s| serde_json::to_vec(&s).ok())
+            .map(|b| b.len())
+            .unwrap_or(0);
+        const SEED_SNAPSHOT_BUDGET: usize = 5_500_000;
+        let mut approx_bytes = base_bytes;
+        let mut to_insert: Vec<(u64, Value, String)> = Vec::new();
+        let mut max_tid = 0u64;
+        for (tid, val, encoded, _) in candidates {
+            let add_len = encoded.len().saturating_add(2);
+            if approx_bytes.saturating_add(add_len) > SEED_SNAPSHOT_BUDGET {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(add_len);
+            max_tid = max_tid.max(tid);
+            to_insert.push((tid, val, encoded));
+        }
+        if to_insert.is_empty() {
+            return Ok(0);
+        }
+
+        let prev_rev = self.archive.revision;
+        let prev_next_tid = self.archive.next_task_id;
+        let prev_origin_rev = self.origin_revision;
+        let prev_pinned_max = self.pinned_query_max_rev;
+
+        let mut seed_commit: Option<Commit> = None;
+        if self.archive.revision == 0 {
+            self.archive.revision = 1;
+            self.origin_revision = 1;
+            self.pinned_query_max_rev = 1;
+            let sid = format!("opendive_seed_{}", Uuid::new_v4().simple());
+            let dig = sha256_bytes(sid.as_bytes());
+            seed_commit = Some(Commit {
+                id: sid,
+                revision: 1,
+                digest: dig,
+            });
+        }
+        self.archive.next_task_id = self.archive.next_task_id.max(max_tid.saturating_add(1));
+
+        let meta_snapshot = (
+            self.archive.version,
+            self.archive.id.clone(),
+            self.archive.created,
+            self.archive.number,
+            self.archive.revision,
+            self.archive.next_task_id,
+            self.archive.last_item_sequence,
+        );
+
+        let persist_res = (|| -> Result<(), String> {
+            let conn = self.ensure_conn()?;
+            conn.exec("BEGIN IMMEDIATE;")?;
+            let tx = (|| -> Result<(), String> {
+                let mut ins = conn.prepare(
+                    "INSERT OR IGNORE INTO tasks(id, record, wire_bytes) VALUES(?1, ?2, ?3)",
+                )?;
+                for (tid, _, encoded) in &to_insert {
+                    ins.reset()?;
+                    ins.bind_i64(1, *tid as i64)?;
+                    ins.bind_text(2, encoded)?;
+                    ins.bind_i64(3, encoded.len() as i64)?;
+                    ins.step()?;
+                }
+                if let Some(ref sc) = seed_commit {
+                    let mut cs = conn.prepare(
+                        "INSERT OR IGNORE INTO recent_commits(update_id, revision, digest) VALUES(?1, ?2, ?3)",
+                    )?;
+                    cs.bind_text(1, &sc.id)?;
+                    cs.bind_i64(2, sc.revision as i64)?;
+                    cs.bind_blob(3, &sc.digest)?;
+                    cs.step()?;
+                }
+                let mut ms = conn.prepare(
+                    "INSERT OR REPLACE INTO meta(singleton, version, history_id, created, number, revision, next_task_id, last_item_sequence) \
+                     VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                ms.bind_i64(1, meta_snapshot.0 as i64)?;
+                ms.bind_text(2, &meta_snapshot.1)?;
+                ms.bind_i64(3, meta_snapshot.2 as i64)?;
+                ms.bind_i64(4, meta_snapshot.3 as i64)?;
+                ms.bind_i64(5, meta_snapshot.4 as i64)?;
+                ms.bind_i64(6, meta_snapshot.5 as i64)?;
+                match meta_snapshot.6 {
+                    Some(seq) => ms.bind_i64(7, seq as i64)?,
+                    None => ms.bind_null(7)?,
+                }
+                ms.step()?;
+                Ok(())
+            })();
+            match tx {
+                Ok(()) => conn.exec("COMMIT;"),
+                Err(e) => {
+                    let _ = conn.exec("ROLLBACK;");
+                    Err(e)
+                }
+            }
+        })();
+
+        if let Err(e) = persist_res {
+            self.archive.revision = prev_rev;
+            self.archive.next_task_id = prev_next_tid;
+            self.origin_revision = prev_origin_rev;
+            self.pinned_query_max_rev = prev_pinned_max;
+            return Err(e);
+        }
+
+        if let Some(sc) = seed_commit {
+            self.archive.recent.push_back(sc);
+        }
+        let inserted = to_insert.len();
+        for (tid, val, _) in to_insert {
+            self.archive.tasks.insert(tid, val);
+        }
+        Ok(inserted)
     }
 
     /// Consumes a deferred reconnect prompt (sent via `input.text.append` after the first history page).
@@ -6028,6 +6221,55 @@ mod tests {
         let hydrate = build_hydrate_native_memory_prompt(Some("[handoff_memory.md]\n偏好中文回复"), Some(&brief));
         assert!(hydrate.contains("偏好中文回复"));
         assert!(hydrate.contains("Polish account switcher"));
+
+        // Native plaintext task seeding into target account B's isolated SQLite WAL:
+        // Account B already has its own task #10; seeding must keep B's #10 intact,
+        // import #11 and #12 natively, never copy A's encrypted files, and be idempotent.
+        let mut sess_b = TaskMemorySession::open(&mem_dir, &key_b).unwrap();
+        sess_b
+            .handle_event(&json!({
+                "type": "memory.update",
+                "update": {
+                    "update_id": "u_cb_1",
+                    "base_revision": 0,
+                    "upsert_tasks": [{
+                        "id": 10,
+                        "state": "done",
+                        "title": "B own task 10",
+                        "created": now - 5.0
+                    }]
+                }
+            }))
+            .unwrap();
+        let seeded = sess_b.sync_plaintext_tasks_from_source(&db_a).unwrap();
+        assert_eq!(seeded, 2); // #11 and #12 imported; #10 preserved
+        assert_eq!(sess_b.task_count(), 3);
+        let mut offer_b = json!({});
+        sess_b.extend_offer(&mut offer_b).unwrap();
+        let snap_tasks = offer_b["state_snapshot"]["tasks"].as_array().unwrap();
+        assert_eq!(snap_tasks.len(), 3);
+        assert!(snap_tasks.iter().any(|t| t["id"] == 10 && t["title"] == "B own task 10"));
+        assert!(snap_tasks.iter().any(|t| t["id"] == 11 && t["title"] == "Polish account switcher"));
+        assert!(offer_b["state_snapshot"]["files"].as_array().unwrap().is_empty());
+        assert!(!offer_b.to_string().contains("SEALED_SERVER_ONLY_CIPHERTEXT_XYZ"));
+        assert!(offer_b["state_snapshot"]["next_task_id"].as_u64().unwrap() >= 13);
+        // Second call is completely idempotent
+        assert_eq!(sess_b.sync_plaintext_tasks_from_source(&db_a).unwrap(), 0);
+        drop(sess_b);
+
+        // Brand-new account C seeded from rev=0 -> rev=1 must reopen cleanly without fake last_update_id
+        let key_c = "3".repeat(64);
+        let mut sess_c = TaskMemorySession::open(&mem_dir, &key_c).unwrap();
+        assert_eq!(sess_c.sync_plaintext_tasks_from_source(&db_a).unwrap(), 3);
+        assert_eq!(sess_c.revision(), 1);
+        let mut offer_c = json!({});
+        sess_c.extend_offer(&mut offer_c).unwrap();
+        assert!(offer_c["state_snapshot"].get("last_update_id").is_none());
+        drop(sess_c);
+        let sess_c2 = TaskMemorySession::open(&mem_dir, &key_c).unwrap();
+        assert_eq!(sess_c2.revision(), 1);
+        assert_eq!(sess_c2.task_count(), 3);
+        drop(sess_c2);
 
         let _ = fs::remove_dir_all(&data_dir);
     }

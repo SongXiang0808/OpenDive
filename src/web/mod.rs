@@ -1160,14 +1160,16 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                     let res = {
                         let mut store = state.store.lock().unwrap();
                         store.switch_active(id).map(|switched| {
+                            let label = store
+                                .display_label_for(&switched.id)
+                                .unwrap_or_else(|| switched.display_name());
                             let accounts = store.list_public();
                             let settings = store.settings();
-                            (switched, accounts, settings)
+                            (label, accounts, settings)
                         })
                     };
                     match res {
-                        Ok((switched, accounts, settings)) => {
-                            let label = switched.display_name();
+                        Ok((label, accounts, settings)) => {
                             logx::info(
                                 "ACCT",
                                 &format!(

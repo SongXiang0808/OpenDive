@@ -621,10 +621,56 @@ impl AccountStore {
     pub fn list_public(&self) -> Vec<PublicAccountView> {
         let now = now_unix_secs();
         let active_id = self.effective_active_id();
+        let mut base_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for a in &self.accounts {
+            let key = a.display_name().to_ascii_lowercase();
+            *base_counts.entry(key).or_insert(0) += 1;
+        }
+        let bound_key = self
+            .settings
+            .official_skydive_account_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         self.accounts
             .iter()
-            .map(|a| a.to_public_view(active_id.as_deref() == Some(a.id.as_str()), now))
+            .map(|a| {
+                let mut view =
+                    a.to_public_view(active_id.as_deref() == Some(a.id.as_str()), now);
+                let dup = base_counts
+                    .get(&view.label.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                if dup {
+                    let short_ws: String = a
+                        .account_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&a.id)
+                        .chars()
+                        .take(8)
+                        .collect();
+                    let is_primary = self.settings.share_official_skydive_db
+                        && bound_key.is_some_and(|bk| bk == view.memory_key);
+                    view.label = if is_primary {
+                        format!("{} [{}·主库]", view.label, short_ws)
+                    } else {
+                        format!("{} [{}]", view.label, short_ws)
+                    };
+                }
+                view
+            })
             .collect()
+    }
+
+    pub fn display_label_for(&self, id: &str) -> Option<String> {
+        self.list_public()
+            .into_iter()
+            .find(|a| a.id == id)
+            .map(|a| a.label)
     }
 
     pub fn get_account(&self, id: &str) -> Option<StoredAccount> {
@@ -1521,6 +1567,31 @@ mod tests {
             reloaded.effective_active_id().as_deref(),
             Some(id_b.as_str())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_email_workspaces_get_disambiguated_labels() {
+        let dir = std::env::temp_dir().join(format!(
+            "opendive_ws_label_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let mut store = AccountStore::load_from_dir(dir.clone());
+        let jwt_1 = "h.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InRlYW0iLCJjaGF0Z3B0X2FjY291bnRfaWQiOiIwYjljNTE0Ni0xMTExIn0sImVtYWlsIjoic2FtZUBleGFtcGxlLmNvbSJ9.s";
+        let jwt_2 = "h.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InRlYW0iLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJhYjQ3NjEwOC0yMjIyIn0sImVtYWlsIjoic2FtZUBleGFtcGxlLmNvbSJ9.s";
+        let raw = format!(
+            r#"[{{"access_token":"{}","account_id":"0b9c5146-1111","email":"same@example.com"}},{{"access_token":"{}","account_id":"ab476108-2222","email":"same@example.com"}}]"#,
+            jwt_1, jwt_2
+        );
+        store.import_raw_text(&raw, "test");
+        let first_key = store.list_public()[0].memory_key.clone();
+        store.ensure_official_skydive_account_key(&first_key);
+
+        let list = store.list_public();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].label.contains("[0b9c5146·主库]"));
+        assert!(list[1].label.contains("[ab476108]"));
+        assert!(!list[1].label.contains("主库"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
