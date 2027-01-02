@@ -394,6 +394,37 @@ fn prepare_official_offer(
                 }
             }
         }
+        // Bidirectional backflow (secondary -> primary, and N-way peer accounts):
+        // Automatically inject genuinely newer tasks from all other peer SQLite WAL archives
+        // into context without ever modifying the official primary.sqlite3 store.
+        let existing_map = opened_mem
+            .as_ref()
+            .map(|m| m.existing_task_created_map())
+            .unwrap_or_default();
+        let cur_db = opened_mem.as_ref().map(|m| m.db_path());
+        if let Some((peer_brief, peer_count)) = task_memory::build_peer_delta_task_brief(
+            data_dir,
+            &mem_key,
+            cur_db,
+            &existing_map,
+            30,
+            3000,
+        ) {
+            logx::info(
+                "MEM",
+                &format!(
+                    "Cross-account bidirectional backflow active: injected {} newer delta task(s) from peer account(s) into context",
+                    peer_count,
+                ),
+            );
+            match combined_standing {
+                Some(ref mut s) => {
+                    s.push_str("\n\n");
+                    s.push_str(&peer_brief);
+                }
+                None => combined_standing = Some(peer_brief),
+            }
+        }
     }
 
     let ctx = signaling::build_official_skydive_context(

@@ -938,6 +938,146 @@ pub fn build_cross_account_task_brief(
     }
 }
 
+/// Scans all peer OpenDive SQLite WAL archives (`task_memory/<other_key>.sqlite3`) read-only and
+/// builds a compact Markdown brief of genuinely NEW tasks created on other accounts that are not
+/// yet present in the current account's archive (bidirectional backflow: secondary -> primary and
+/// N-way peer continuity). Never modifies `primary.sqlite3` and never reads `ciphertext`.
+pub fn build_peer_delta_task_brief(
+    data_dir: &Path,
+    current_account_key: &str,
+    current_db_path: Option<&Path>,
+    existing_tasks_created: &HashMap<u64, f64>,
+    max_tasks: usize,
+    max_chars: usize,
+) -> Option<(String, usize)> {
+    if max_tasks == 0 || max_chars < 200 {
+        return None;
+    }
+    let mem_dir = data_dir.join("task_memory");
+    let entries = fs::read_dir(&mem_dir).ok()?;
+
+    let mut deltas: Vec<InheritedTaskBrief> = Vec::new();
+    let mut seen_keys: HashSet<(u64, i64)> = HashSet::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(key) = name.strip_suffix(".sqlite3") else {
+            continue;
+        };
+        if key == current_account_key || validate_key(key).is_err() {
+            continue;
+        }
+        if current_db_path.is_some_and(|cur| cur == path.as_path()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(peer_tasks) = extract_plaintext_tasks_from_db(&path, 250, None) else {
+            continue;
+        };
+        for t in peer_tasks {
+            let is_delta = match existing_tasks_created.get(&t.id) {
+                None => true,
+                Some(&existing_created) => {
+                    // Seeded copies share the exact `created` timestamp (`diff == 0`); only treat
+                    // same-ID rows as delta when created >60s apart AND the peer task is newer.
+                    let peer_ts = t.changed.max(t.created);
+                    (existing_created - t.created).abs() > 60.0 && peer_ts > existing_created
+                }
+            };
+            if !is_delta {
+                continue;
+            }
+            let dedup_key = (t.id, t.created.round() as i64);
+            if seen_keys.insert(dedup_key) {
+                deltas.push(t);
+            }
+        }
+    }
+
+    if deltas.is_empty() {
+        return None;
+    }
+
+    deltas.sort_by(|a, b| {
+        let a_ts = a.changed.max(a.created);
+        let b_ts = b.changed.max(b.created);
+        b_ts.total_cmp(&a_ts).then_with(|| b.id.cmp(&a.id))
+    });
+
+    // Prioritize unfinished/paused peer tasks first (up to 8), then newest remaining delta tasks.
+    let mut ordered: Vec<&InheritedTaskBrief> = Vec::with_capacity(max_tasks.min(deltas.len()));
+    for t in &deltas {
+        let is_open = matches!(t.state.as_str(), "active" | "queued")
+            || t.reason.as_deref() == Some("paused")
+            || t.reason.as_deref() == Some("unexpectedExit");
+        if is_open && ordered.len() < 8.min(max_tasks) {
+            ordered.push(t);
+        }
+    }
+    for t in &deltas {
+        if ordered.len() >= max_tasks {
+            break;
+        }
+        if !ordered
+            .iter()
+            .any(|x| x.id == t.id && (x.created - t.created).abs() < 1.0)
+        {
+            ordered.push(t);
+        }
+    }
+
+    let mut out = format!(
+        "[peer_accounts_recent_tasks (delta_count={})]\n\
+         The user also worked under another account in OpenDive before switching to this account. \
+         Below are newer tasks created on the other account(s) that are not yet in this account's local archive (newest first). \
+         Use them as background memory when relevant; do NOT auto-start any task until asked:\n",
+        ordered.len()
+    );
+    let mut included = 0usize;
+    for t in ordered {
+        let title_clean: String = t
+            .title
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(80)
+            .collect();
+        let req_clean: String = t
+            .request
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(110)
+            .collect();
+        let tag = match t.reason.as_deref() {
+            Some("paused") => "paused",
+            Some("unexpectedExit") => "interrupted",
+            _ => t.state.as_str(),
+        };
+        let mut line = format!("- #{} [{} {}] {}", t.id, t.date, tag, title_clean);
+        if !req_clean.is_empty() && req_clean != title_clean {
+            line.push_str(&format!(" | {}", req_clean));
+        }
+        line.push('\n');
+        if out.chars().count() + line.chars().count() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+        included += 1;
+    }
+    if included == 0 {
+        None
+    } else {
+        Some((out.trim_end().to_string(), included))
+    }
+}
+
 /// Builds the 1-click prompt sent to the OLD account's live session so it can decrypt and export
 /// its own encrypted Skydive notes (`preferences.md`, `memory.md`, key task progress) into the
 /// shared local plaintext `handoff_memory.md` file before switching accounts.
@@ -2038,6 +2178,24 @@ impl TaskMemorySession {
 
     pub fn item_count(&self) -> usize {
         self.archive.item_count
+    }
+
+    /// Returns a map of `task_id -> created_unix_f64` for all tasks currently loaded in this
+    /// session's archive (zero disk I/O), used to compute cross-account delta tasks accurately.
+    pub fn existing_task_created_map(&self) -> HashMap<u64, f64> {
+        self.archive
+            .tasks
+            .iter()
+            .map(|(&tid, v)| {
+                let ts = v
+                    .get("created")
+                    .and_then(|x| x.as_f64())
+                    .filter(|&c| c > 0.0)
+                    .or_else(|| v.get("changed").and_then(|x| x.as_f64()))
+                    .unwrap_or(0.0);
+                (tid, ts)
+            })
+            .collect()
     }
 
     /// Automatically seeds missing plaintext `tasks` records from another account's SQLite archive
@@ -6270,6 +6428,49 @@ mod tests {
         assert_eq!(sess_c2.revision(), 1);
         assert_eq!(sess_c2.task_count(), 3);
         drop(sess_c2);
+
+        // Bidirectional backflow (secondary B -> primary A):
+        // Add a brand-new task #100 and a newer colliding task #10 on B, then switch back to A.
+        let mut sess_b2 = TaskMemorySession::open(&mem_dir, &key_b).unwrap();
+        sess_b2
+            .handle_event(&json!({
+                "type": "memory.update",
+                "update": {
+                    "update_id": "u_cb_2",
+                    "base_revision": 1,
+                    "upsert_tasks": [{
+                        "id": 100,
+                        "state": "done",
+                        "reason": "paused",
+                        "title": "New work done on secondary account",
+                        "request": "Continue secondary work after switching back",
+                        "created": now + 200.0,
+                        "changed": now + 210.0,
+                        "hidden": false
+                    }]
+                }
+            }))
+            .unwrap();
+        drop(sess_b2);
+
+        let sess_a2 = TaskMemorySession::open(&mem_dir, &key_a).unwrap();
+        let existing_a = sess_a2.existing_task_created_map();
+        let (backflow, bf_count) = build_peer_delta_task_brief(
+            &data_dir,
+            &key_a,
+            Some(sess_a2.db_path()),
+            &existing_a,
+            20,
+            2000,
+        )
+        .expect("switching back to A must inherit newer delta tasks from B");
+        // Must include B's brand-new #100 and B's newer colliding #10, but NOT duplicate A's seeded #11!
+        assert_eq!(bf_count, 2);
+        assert!(backflow.contains("#100"));
+        assert!(backflow.contains("New work done on secondary account"));
+        assert!(backflow.contains("B own task 10"));
+        assert!(!backflow.contains("Polish account switcher"));
+        drop(sess_a2);
 
         let _ = fs::remove_dir_all(&data_dir);
     }
