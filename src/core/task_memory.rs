@@ -162,6 +162,38 @@ pub struct OfficialSkydiveDbInfo {
     pub writer_alive: bool,
 }
 
+/// Plaintext task summary extracted read-only from any local Skydive/OpenDive SQLite archive
+/// for cross-account memory inheritance and local task browsing. Never reads `ciphertext`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct InheritedTaskBrief {
+    pub id: u64,
+    pub title: String,
+    pub request: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub created: f64,
+    pub changed: f64,
+    pub date: String,
+}
+
+/// Non-secret overview of any discoverable local task-memory SQLite archive (official Skydive
+/// `primary.sqlite3` or per-account OpenDive SQLite WAL) for cross-account memory inheritance UI.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MemoryArchiveOverview {
+    /// Stable selector key: `"official"` or `<64-hex-account-key>`.
+    pub source_id: String,
+    pub kind: String,
+    pub label: String,
+    pub account_key: Option<String>,
+    pub path: String,
+    pub revision: u64,
+    pub tasks: usize,
+    pub pending_tasks: usize,
+    pub files: usize,
+    pub items: usize,
+    pub total_bytes: u64,
+}
+
 /// Discovers official Skydive `primary.sqlite3` databases under `%USERPROFILE%\.codex\skydive\tasks`.
 /// Read-only and strictly non-secret (never returns titles, prompts, or ciphertext).
 pub fn discover_official_skydive_dbs() -> Vec<OfficialSkydiveDbInfo> {
@@ -510,6 +542,441 @@ fn inspect_sqlite_archive(path: &Path) -> Result<SqliteInspectStats, String> {
         pending_tasks,
         items,
     })
+}
+
+fn format_unix_utc_date(ts: f64) -> String {
+    if !ts.is_finite() || ts <= 0.0 {
+        return "unknown".to_string();
+    }
+    let days = (ts as i64).div_euclid(86_400);
+    // Howard Hinnant civil_from_days algorithm (UTC YYYY-MM-DD)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+/// Lists all discoverable local SQLite task-memory archives (official Skydive `primary.sqlite3`
+/// plus per-account OpenDive SQLite WAL stores), sorted richest-first. Strictly non-secret.
+pub fn list_all_memory_archives(
+    data_dir: &Path,
+    official_db_override: Option<&str>,
+    official_bound_key: Option<&str>,
+    account_labels: &[(String, String)],
+) -> Vec<MemoryArchiveOverview> {
+    let label_for_key = |k: &str| -> Option<String> {
+        account_labels
+            .iter()
+            .find(|(ak, _)| ak == k)
+            .map(|(_, lbl)| lbl.clone())
+    };
+    let mut out: Vec<MemoryArchiveOverview> = Vec::new();
+
+    if let Some(official_path) = resolve_official_skydive_db(official_db_override) {
+        if let Ok(info) = inspect_official_skydive_db(&official_path) {
+            let bound = official_bound_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let owner_tag = bound
+                .as_deref()
+                .and_then(label_for_key)
+                .map(|l| format!("原生 Skydive 主库 ({})", l))
+                .unwrap_or_else(|| "原生 Skydive 主库 (primary.sqlite3)".to_string());
+            out.push(MemoryArchiveOverview {
+                source_id: "official".to_string(),
+                kind: "official_skydive".to_string(),
+                label: owner_tag,
+                account_key: bound,
+                path: info.path,
+                revision: info.revision,
+                tasks: info.tasks,
+                pending_tasks: info.pending_tasks,
+                files: info.files,
+                items: info.items,
+                total_bytes: info.total_bytes,
+            });
+        }
+    }
+
+    let mem_dir = data_dir.join("task_memory");
+    if let Ok(entries) = fs::read_dir(&mem_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(key) = name.strip_suffix(".sqlite3") else {
+                continue;
+            };
+            if validate_key(key).is_err() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Ok(stats) = inspect_sqlite_archive(&path) {
+                let files = SqliteConn::open_ro(&path)
+                    .ok()
+                    .and_then(|c| query_single_i64(&c, "SELECT COUNT(*) FROM files").ok())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let lbl = label_for_key(key)
+                    .map(|l| format!("OpenDive 独立库 ({})", l))
+                    .unwrap_or_else(|| format!("OpenDive 独立库 ({}…)", &key[..10]));
+                out.push(MemoryArchiveOverview {
+                    source_id: key.to_string(),
+                    kind: "opendive_wal".to_string(),
+                    label: lbl,
+                    account_key: Some(key.to_string()),
+                    path: path.to_string_lossy().into_owned(),
+                    revision: stats.revision,
+                    tasks: stats.tasks,
+                    pending_tasks: stats.pending_tasks,
+                    files,
+                    items: stats.items,
+                    total_bytes: sqlite_disk_bytes(&path),
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| (b.tasks, b.revision, b.items).cmp(&(a.tasks, a.revision, a.items)));
+    out
+}
+
+/// Extracts plaintext task records (`id`, `title`, `request`, `state`, `reason`, timestamps)
+/// strictly read-only from either an official Skydive v4 `primary.sqlite3` or an OpenDive
+/// SQLite WAL archive. Never accesses or decrypts `files.ciphertext` or `history_items`.
+pub fn extract_plaintext_tasks_from_db(
+    db_path: &Path,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<Vec<InheritedTaskBrief>, String> {
+    let meta = fs::symlink_metadata(db_path)
+        .map_err(|e| format!("Memory archive not accessible: {}", e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Refusing to read non-regular memory archive".to_string());
+    }
+    let conn = SqliteConn::open_ro(db_path)?;
+    let mut st = conn.prepare("SELECT record FROM tasks")?;
+    let q_lower = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let mut tasks = Vec::new();
+    while st.step()? == StepResult::Row {
+        let bytes = st.col_blob(0);
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(id) = v.get("id").and_then(|x| x.as_u64()) else {
+            continue;
+        };
+        let hidden = v.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false);
+        if hidden && q_lower.is_none() {
+            continue;
+        }
+        let title = v
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let request = v
+            .get("request")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() && request.is_empty() {
+            continue;
+        }
+        let state = v
+            .get("state")
+            .and_then(|x| x.as_str())
+            .unwrap_or("done")
+            .trim()
+            .to_string();
+        let reason = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let created = v.get("created").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let changed = v
+            .get("changed")
+            .and_then(|x| x.as_f64())
+            .filter(|&c| c > 0.0)
+            .unwrap_or(created);
+
+        if let Some(ref q) = q_lower {
+            let id_str = id.to_string();
+            let hit = id_str.contains(q)
+                || title.to_lowercase().contains(q)
+                || request.to_lowercase().contains(q)
+                || state.to_lowercase().contains(q);
+            if !hit {
+                continue;
+            }
+        }
+        let date = format_unix_utc_date(changed.max(created));
+        tasks.push(InheritedTaskBrief {
+            id,
+            title,
+            request,
+            state,
+            reason,
+            created,
+            changed,
+            date,
+        });
+    }
+
+    // Sort: active/queued/paused unfinished tasks first when not filtering, otherwise newest first
+    tasks.sort_by(|a, b| {
+        let a_ts = a.changed.max(a.created);
+        let b_ts = b.changed.max(b.created);
+        b_ts.total_cmp(&a_ts).then_with(|| b.id.cmp(&a.id))
+    });
+    if limit > 0 && tasks.len() > limit {
+        tasks.truncate(limit);
+    }
+    Ok(tasks)
+}
+
+/// Resolves which read-only source DB should supply cross-account plaintext task memory for a
+/// session under `current_account_key`. Returns `None` if the session is already directly attached
+/// to that same archive (no duplication needed).
+pub fn resolve_inheritance_source(
+    data_dir: &Path,
+    current_account_key: &str,
+    using_official_db: bool,
+    configured_source: Option<&str>,
+    official_db_override: Option<&str>,
+    official_bound_key: Option<&str>,
+) -> Option<(PathBuf, String)> {
+    let source_pref = configured_source
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto");
+
+    if let Some(pref) = source_pref {
+        if pref == "official"
+            || official_bound_key
+                .map(str::trim)
+                .is_some_and(|b| !b.is_empty() && b == pref)
+        {
+            if using_official_db {
+                return None;
+            }
+            let p = resolve_official_skydive_db(official_db_override)?;
+            return Some((p, "official_skydive".to_string()));
+        }
+        if pref == current_account_key {
+            return None;
+        }
+        if validate_key(pref).is_ok() {
+            let p = data_dir.join("task_memory").join(format!("{}.sqlite3", pref));
+            if p.is_file() {
+                return Some((p, format!("account:{}", &pref[..10])));
+            }
+        }
+        return None;
+    }
+
+    // Auto mode: if the current account is already attached directly to the official shared DB,
+    // no cross-account task inheritance is needed.
+    if using_official_db {
+        return None;
+    }
+
+    let mut best: Option<(usize, u64, PathBuf, String)> = None;
+    if let Some(official_path) = resolve_official_skydive_db(official_db_override) {
+        if let Ok(info) = inspect_official_skydive_db(&official_path) {
+            if info.tasks > 0 {
+                best = Some((
+                    info.tasks,
+                    info.revision,
+                    official_path,
+                    "official_skydive".to_string(),
+                ));
+            }
+        }
+    }
+
+    let mem_dir = data_dir.join("task_memory");
+    if let Ok(entries) = fs::read_dir(&mem_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(key) = name.strip_suffix(".sqlite3") else {
+                continue;
+            };
+            if key == current_account_key || validate_key(key).is_err() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Ok(stats) = inspect_sqlite_archive(&path) {
+                if stats.tasks > 0 {
+                    let better = match &best {
+                        None => true,
+                        Some((bt, br, _, _)) => (stats.tasks, stats.revision) > (*bt, *br),
+                    };
+                    if better {
+                        let lbl = format!("account:{}", &key[..10]);
+                        best = Some((
+                            stats.tasks,
+                            stats.revision,
+                            path,
+                            lbl,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    best.map(|(_, _, p, label)| (p, label))
+}
+
+/// Formats a compact, bounded Markdown brief of the newest / paused plaintext tasks from another
+/// account's SQLite archive for `session.context` cross-account continuity.
+pub fn build_cross_account_task_brief(
+    source_db: &Path,
+    source_label: &str,
+    max_tasks: usize,
+    max_chars: usize,
+) -> Option<(String, usize)> {
+    if max_tasks == 0 || max_chars < 200 {
+        return None;
+    }
+    let all = extract_plaintext_tasks_from_db(source_db, max_tasks.saturating_mul(3).max(60), None)
+        .ok()?;
+    if all.is_empty() {
+        return None;
+    }
+
+    // Prioritize unfinished / paused tasks first (up to 10), then newest remaining tasks.
+    let mut ordered: Vec<&InheritedTaskBrief> = Vec::with_capacity(max_tasks);
+    for t in &all {
+        let is_open = matches!(t.state.as_str(), "active" | "queued")
+            || t.reason.as_deref() == Some("paused")
+            || t.reason.as_deref() == Some("unexpectedExit");
+        if is_open && ordered.len() < 10.min(max_tasks) {
+            ordered.push(t);
+        }
+    }
+    for t in &all {
+        if ordered.len() >= max_tasks {
+            break;
+        }
+        if !ordered.iter().any(|x| x.id == t.id) {
+            ordered.push(t);
+        }
+    }
+
+    let mut out = format!(
+        "[cross_account_inherited_tasks (source={}, total_loaded={})]\n\
+         The user switched accounts in OpenDive and wants continuity with their previous account's tasks. \
+         Use these records as background memory when the user asks about prior work; do NOT auto-start any task until asked:\n",
+        source_label,
+        ordered.len()
+    );
+    let mut included = 0usize;
+    for t in ordered {
+        let title_clean: String = t
+            .title
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(80)
+            .collect();
+        let req_clean: String = t
+            .request
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(110)
+            .collect();
+        let tag = match t.reason.as_deref() {
+            Some("paused") => "paused",
+            Some("unexpectedExit") => "interrupted",
+            _ => t.state.as_str(),
+        };
+        let mut line = format!("- #{} [{} {}] {}", t.id, t.date, tag, title_clean);
+        if !req_clean.is_empty() && req_clean != title_clean {
+            line.push_str(&format!(" | {}", req_clean));
+        }
+        line.push('\n');
+        if out.chars().count() + line.chars().count() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+        included += 1;
+    }
+    if included == 0 {
+        None
+    } else {
+        Some((out.trim_end().to_string(), included))
+    }
+}
+
+/// Builds the 1-click prompt sent to the OLD account's live session so it can decrypt and export
+/// its own encrypted Skydive notes (`preferences.md`, `memory.md`, key task progress) into the
+/// shared local plaintext `handoff_memory.md` file before switching accounts.
+pub fn build_extract_handoff_prompt(handoff_disk_path: &Path) -> String {
+    format!(
+        "【跨账号记忆交接 · 步骤1】我准备在 OpenDive 中切换账号，需要把你当前账号里的加密记忆无损带到新账号。\n\
+         请先使用你的内置记忆读取工具查看 `preferences.md`、`memory.md`、最近的 `tasks`（尤其是未完成或近期重要任务）以及关键的 `task*/progress.md` / `notes.md`。\n\
+         然后整理成一份精炼、结构化的中文 Markdown 交接文档（包含：1. 用户长期习惯与交互偏好；2. 正在进行的项目与关键背景；3. 未完成任务与下一步；4. 重要踩坑与约定），直接写入本地文件：\n\
+         {}\n\
+         （UTF-8 编码覆盖保存即可；请勿包含任何账号密码或 Token）。保存完成后，在屏幕上简短回复「交接记忆已导出到 handoff_memory.md」。",
+        handoff_disk_path.display()
+    )
+}
+
+/// Builds the 1-click prompt sent to the NEW account's live session so it writes the inherited
+/// preferences, `handoff_memory.md`, and recent task summary directly into the NEW account's own
+/// native encrypted Skydive memory (`preferences.md`, `memory.md`, and task notes).
+pub fn build_hydrate_native_memory_prompt(
+    standing_vfs: Option<&str>,
+    inherited_tasks_brief: Option<&str>,
+) -> String {
+    let mut prompt = String::from(
+        "【跨账号记忆交接 · 步骤2】我刚从旧账号切换到当前新账号，希望你把以下继承的长期偏好、交接记忆与近期任务背景永久写入你当前账号的原生记忆空间。\n\
+         请立即使用你的原生记忆写入工具（如 `write preferences.md`、`write memory.md` 或新建交接笔记 `write handoff_inherited.md`）完整保存这些内容，不要执行其他无关桌面操作，也不要自动启动旧任务。\n\
+         保存完成后，请在屏幕上简短回复「新账号原生记忆已同步完成」。\n",
+    );
+    if let Some(vfs) = standing_vfs.map(str::trim).filter(|s| !s.is_empty()) {
+        let bounded: String = vfs.chars().take(5500).collect();
+        prompt.push_str("\n=== 共享偏好与交接记忆 ===\n");
+        prompt.push_str(&bounded);
+        prompt.push('\n');
+    }
+    if let Some(tasks) = inherited_tasks_brief.map(str::trim).filter(|s| !s.is_empty()) {
+        let bounded: String = tasks.chars().take(3000).collect();
+        prompt.push_str("\n=== 原账号近期任务摘要 ===\n");
+        prompt.push_str(&bounded);
+        prompt.push('\n');
+    }
+    prompt
 }
 
 fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -5461,5 +5928,107 @@ mod tests {
 
         drop(sess);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_account_plaintext_task_extraction_and_handoff_brief_work_readonly() {
+        let data_dir = temp_dir();
+        let mem_dir = data_dir.join("task_memory");
+        let key_a = "1".repeat(64);
+        let key_b = "2".repeat(64);
+
+        let mut sess_a = TaskMemorySession::open(&mem_dir, &key_a).unwrap();
+        let now = now_unix_secs() as f64;
+        sess_a
+            .handle_event(&json!({
+                "type": "memory.update",
+                "update": {
+                    "update_id": "u_ca_1",
+                    "base_revision": 0,
+                    "upsert_tasks": [
+                        {
+                            "id": 10,
+                            "state": "done",
+                            "title": "Build OpenDive relay",
+                            "request": "Fix UDP relay latency",
+                            "created": now - 100.0,
+                            "changed": now - 90.0,
+                            "hidden": false
+                        },
+                        {
+                            "id": 11,
+                            "state": "done",
+                            "reason": "paused",
+                            "title": "Polish account switcher",
+                            "request": "Keep memory after switching account",
+                            "created": now - 50.0,
+                            "changed": now - 40.0,
+                            "hidden": false
+                        },
+                        {
+                            "id": 12,
+                            "state": "done",
+                            "title": "Hidden internal task",
+                            "request": "Should be skipped without query",
+                            "created": now - 10.0,
+                            "changed": now - 10.0,
+                            "hidden": true
+                        }
+                    ],
+                    "upsert_files": [{
+                        "id": "file_secret_1",
+                        "owner_task_id": 11,
+                        "revision": 1,
+                        "ciphertext": "SEALED_SERVER_ONLY_CIPHERTEXT_XYZ"
+                    }]
+                }
+            }))
+            .unwrap();
+        let db_a = sess_a.db_path().to_path_buf();
+        drop(sess_a);
+
+        // Read-only extraction returns visible plaintext tasks newest-first and never includes ciphertext
+        let all = extract_plaintext_tasks_from_db(&db_a, 20, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, 11);
+        assert_eq!(all[1].id, 10);
+
+        let filtered = extract_plaintext_tasks_from_db(&db_a, 20, Some("relay")).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 10);
+
+        // Resolution returns None when explicitly pointing to own account, and returns key_a for key_b
+        assert!(resolve_inheritance_source(
+            &data_dir,
+            &key_a,
+            false,
+            Some(&key_a),
+            None,
+            None
+        )
+        .is_none());
+        let (src_db, src_label) = resolve_inheritance_source(
+            &data_dir,
+            &key_b,
+            false,
+            Some(&key_a),
+            None,
+            None,
+        )
+        .expect("should resolve account A as source for account B");
+        assert_eq!(src_db, db_a);
+
+        let (brief, count) = build_cross_account_task_brief(&src_db, &src_label, 10, 2000).unwrap();
+        assert_eq!(count, 2);
+        assert!(brief.contains("#11"));
+        assert!(brief.contains("Polish account switcher"));
+        assert!(brief.contains("paused"));
+        assert!(!brief.contains("SEALED_SERVER_ONLY_CIPHERTEXT_XYZ"));
+
+        let hydrate = build_hydrate_native_memory_prompt(Some("[handoff_memory.md]\n偏好中文回复"), Some(&brief));
+        assert!(hydrate.contains("偏好中文回复"));
+        assert!(hydrate.contains("Polish account switcher"));
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

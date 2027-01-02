@@ -724,14 +724,14 @@
 
       <div class="card">
         <h2>
-          <span>已导入订阅账号池</span>
-          <span class="mono">按 account_id 多工作空间隔离</span>
+          <span>已导入订阅账号池 · 一键换号</span>
+          <span class="mono">独立加密库隔离 · 换号自动继承原记忆</span>
         </h2>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>账号 / 来源</th>
+                <th>账号 / 来源 / 记忆库</th>
                 <th>套餐 / 状态</th>
                 <th>5h / 7d 实时额度</th>
                 <th>凭证信息</th>
@@ -742,6 +742,48 @@
               <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px">正在加载账号池…</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>🔄 跨账号换号记忆无损继承与交接</span>
+          <div class="row" style="margin:0">
+            <button type="button" id="btn-handoff-extract" class="sm primary">① 从当前旧号提取加密笔记</button>
+            <button type="button" id="btn-handoff-hydrate" class="sm primary">② 写入当前新号原生记忆</button>
+          </div>
+        </h2>
+        <p class="card-desc">
+          每个账号保留各自独立的 OpenAI 加密任务库（绝不污染原号 <code>primary.sqlite3</code>）；换号后 OpenDive 自动读取原号<b>明文任务列表</b>与共享 <code>memory.md</code> / <code>preferences.md</code> / <code>handoff_memory.md</code> 注入新号会话。需要把旧号<b>加密笔记</b>（如内部 <code>progress.md</code>）一并带走时，可按 <b>① 提取 → 换号 → ② 写入</b> 一键完成。
+        </p>
+        <div class="form-grid" style="margin-block-end:10px">
+          <div class="field">
+            <label for="set-memory-source">记忆继承源数据库</label>
+            <select id="set-memory-source">
+              <option value="auto">自动选择最丰富的记忆库（推荐）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>跨号交接文件 (<code>handoff_memory.md</code>)</label>
+            <div class="code-strip" id="handoff-status">检测中…</div>
+          </div>
+        </div>
+        <label class="check-row"><input id="set-inherit-memory" type="checkbox" checked> 换号后自动继承原账号明文任务记录与交接记忆（会话启动时自动注入上下文）</label>
+        <div class="row" style="margin-block-start:10px;flex-wrap:wrap">
+          <button type="button" class="sm primary btn-save-all">保存继承设置</button>
+          <button type="button" id="btn-handoff-open-editor" class="sm">查看 / 编辑 handoff_memory.md</button>
+          <button type="button" id="btn-handoff-import-md" class="sm">导入本地 .md 笔记到交接包…</button>
+          <input id="handoff-md-input" type="file" accept=".md,.txt,text/markdown,text/plain" multiple hidden>
+          <button type="button" id="btn-handoff-copy-prompt" class="sm">复制提取提示词</button>
+        </div>
+
+        <div style="margin-block-start:14px;padding-block-start:12px;border-top:1px solid var(--border)">
+          <div class="row" style="margin:0 0 8px">
+            <input id="inherited-task-q" type="text" placeholder="检索原账号历史任务（标题 / 原始请求 / 任务号）…" style="flex:1">
+            <button type="button" id="btn-inherited-search" class="sm">检索原号任务</button>
+          </div>
+          <div id="inherited-task-meta" class="mono" style="margin-block-end:6px">点击「检索原号任务」可浏览并置顶任意历史任务到换号交接记忆</div>
+          <div id="inherited-tasks-box" style="max-block-size:260px;overflow:auto;display:flex;flex-direction:column;gap:6px"></div>
         </div>
       </div>
     </section>
@@ -1020,6 +1062,10 @@
     let currentSettings = {};
     let lastTaskMemorySummary = null;
     let lastOfficialSkydiveDbs = [];
+    let lastMemoryArchives = [];
+    let lastHandoffDiskPath = '';
+    let lastHandoffBytes = 0;
+    let lastInheritedTasks = [];
     let fbRating = 'good';
     let pendingModalAction = null;
     let toastTimer = null;
@@ -1146,6 +1192,44 @@
       }).join('');
     }
 
+    function renderMemoryArchiveBadge(acct) {
+      const boundKey = (currentSettings.official_skydive_account_key || '').trim();
+      const sharing = currentSettings.share_official_skydive_db !== false;
+      const offArch = (lastMemoryArchives || []).find((m) => m.kind === 'official_skydive');
+      if (sharing && offArch && (!boundKey || boundKey === acct.memory_key)) {
+        return `<span class="badge ok">原生主库 · ${offArch.tasks} 任务</span>`;
+      }
+      const ownArch = (lastMemoryArchives || []).find((m) => m.kind === 'opendive_wal' && m.account_key === acct.memory_key);
+      const inheritOn = currentSettings.inherit_memory_on_switch !== false;
+      const ownText = ownArch ? `独立库 · ${ownArch.tasks} 任务` : '新独立库 · 0 任务';
+      return `<span class="badge">${ownText}${inheritOn ? ' · 自动继承原记忆' : ''}</span>`;
+    }
+
+    function renderMemorySourcesSelect() {
+      const sel = $('set-memory-source');
+      if (sel && document.activeElement !== sel) {
+        const desired = currentSettings.memory_source_account_key || 'auto';
+        const opts = ['<option value="auto">自动选择最丰富的记忆库（推荐）</option>'];
+        for (const a of (lastMemoryArchives || [])) {
+          opts.push(`<option value="${esc(a.source_id)}">${esc(a.label)} — ${a.tasks} 任务 · rev=${a.revision}</option>`);
+        }
+        const nextHtml = opts.join('');
+        if (sel.dataset.lastHtml !== nextHtml) {
+          sel.innerHTML = nextHtml;
+          sel.dataset.lastHtml = nextHtml;
+        }
+        sel.value = opts.some((o) => o.includes(`value="${esc(desired)}"`)) ? desired : 'auto';
+      }
+      const hs = $('handoff-status');
+      if (hs) {
+        if (lastHandoffBytes > 0) {
+          hs.textContent = `已就绪 (${(lastHandoffBytes / 1024).toFixed(1)} KB) · ${lastHandoffDiskPath || 'vfs/handoff_memory.md'}`;
+        } else {
+          hs.textContent = `尚未生成（可选 · 换号仍自动继承明文任务）· ${lastHandoffDiskPath || 'vfs/handoff_memory.md'}`;
+        }
+      }
+    }
+
     function renderAccounts(accounts) {
       currentAccounts = accounts || [];
       const ready = currentAccounts.filter((a) => a.enabled && a.status === 'ready').length;
@@ -1160,13 +1244,14 @@
       tbody.innerHTML = currentAccounts.map((a) => {
         const q = a.quota ? `<div class="bar-wrap">${renderBar('5h', a.quota.primary_used_percent, a.quota.primary_reset_after_secs)}${renderBar('7d', a.quota.secondary_used_percent, a.quota.secondary_reset_after_secs)}</div>` : '<span class="mono">未检测</span>';
         const scls = a.status === 'ready' ? 'ok' : (a.status === 'expired' || a.status === 'quota_full' ? 'err' : 'warn');
+        const memBadge = renderMemoryArchiveBadge(a);
         return `<tr>
-          <td><strong>${esc(a.label)}</strong> ${a.is_active ? '<span class="badge active">默认</span>' : ''}<div class="mono">${esc(a.source)}</div>${a.last_error ? `<div style="font-size:11.5px;color:var(--err)">${esc(a.last_error)}</div>` : ''}</td>
+          <td><strong>${esc(a.label)}</strong> ${a.is_active ? '<span class="badge active">当前使用</span>' : ''} ${memBadge}<div class="mono">${esc(a.source)}</div>${a.last_error ? `<div style="font-size:11.5px;color:var(--err)">${esc(a.last_error)}</div>` : ''}</td>
           <td><span class="badge">${esc((a.plan_type || 'unknown').toUpperCase())}</span> <span class="badge ${scls}">${esc(a.status)}</span></td>
           <td>${q}</td>
           <td><div class="mono">${esc(a.token_preview)}</div><div class="mono">${esc(fmtExpiry(a.exp_unix))}</div></td>
           <td><div class="row" style="margin:0">
-            ${!a.is_active ? `<button type="button" class="sm" data-act="activate" data-id="${esc(a.id)}">默认</button>` : ''}
+            ${!a.is_active ? `<button type="button" class="sm primary" data-act="switch" data-id="${esc(a.id)}" data-label="${esc(a.label)}">一键换号</button>` : ''}
             <button type="button" class="sm" data-act="check" data-id="${esc(a.id)}">测额</button>
             ${a.has_refresh_token ? `<button type="button" class="sm" data-act="refresh" data-id="${esc(a.id)}">续期</button>` : ''}
             <button type="button" class="sm" data-act="toggle" data-id="${esc(a.id)}" data-enabled="${!a.enabled}">${a.enabled ? '停用' : '启用'}</button>
@@ -1420,11 +1505,14 @@
       $('set-ann-capture').checked = s.annotations_in_capture !== false;
       $('set-task-memory').checked = s.task_memory_enabled !== false;
       $('set-share-official-db').checked = s.share_official_skydive_db !== false;
+      if ($('set-inherit-memory')) $('set-inherit-memory').checked = s.inherit_memory_on_switch !== false;
+      renderMemorySourcesSelect();
       const spMap = { high_risk: '高危弹窗审核', strict: '严格全量审核', server_only: '仅服务端确认' };
       $('kpi-safety').textContent = spMap[s.safety_policy] || s.safety_policy;
     }
 
     async function saveSettings() {
+      const memSrc = $('set-memory-source') ? $('set-memory-source').value : 'auto';
       const payload = {
         ...currentSettings,
         backend_mode: $('set-backend').value,
@@ -1451,12 +1539,15 @@
         annotations_in_capture: $('set-ann-capture').checked,
         task_memory_enabled: $('set-task-memory').checked,
         share_official_skydive_db: $('set-share-official-db').checked,
+        inherit_memory_on_switch: $('set-inherit-memory') ? $('set-inherit-memory').checked : true,
+        memory_source_account_key: (memSrc && memSrc !== 'auto') ? memSrc : null,
         panel_port: currentSettings.panel_port || 17891,
       };
       try {
         const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
         if (res.official_skydive_dbs) lastOfficialSkydiveDbs = res.official_skydive_dbs;
         applySettingsToForm(res.settings);
+        renderAccounts(currentAccounts);
         renderTaskMemory(lastTaskMemorySummary, res.settings.task_memory_enabled);
         showToast('✓ 配置已保存并实时同步至悬浮窗');
       } catch (e) { showToast('保存失败: ' + e.message); }
@@ -1571,13 +1662,132 @@
       }
       btn.disabled = true;
       try {
-        const body = act === 'toggle' ? JSON.stringify({ enabled: btn.dataset.enabled === 'true' }) : '{}';
+        const body = act === 'toggle'
+          ? JSON.stringify({ enabled: btn.dataset.enabled === 'true' })
+          : (act === 'switch' ? JSON.stringify({ reconnect: true }) : '{}');
         const res = await api(`/api/accounts/${encodeURIComponent(id)}/${act}`, { method: 'POST', body });
+        if (res.settings) currentSettings = res.settings;
         renderAccounts(res.accounts);
-        showToast('操作成功');
+        if (act === 'switch') {
+          showToast(`✓ 已切换至 ${res.switched_to || btn.dataset.label || id}（会话中将自动无感重连并保留记忆）`);
+        } else {
+          showToast('操作成功');
+        }
       } catch (err) { showToast('操作失败: ' + err.message); }
       finally { btn.disabled = false; }
     });
+
+    // Cross-account memory handoff & plaintext task search
+    async function loadInheritedTasks() {
+      const q = ($('inherited-task-q')?.value || '').trim();
+      const src = $('set-memory-source')?.value || 'auto';
+      const meta = $('inherited-task-meta');
+      const box = $('inherited-tasks-box');
+      if (!box) return;
+      if (meta) meta.textContent = '正在读取原账号明文任务索引…';
+      try {
+        const qs = new URLSearchParams({ source: src, q, limit: '60' });
+        const res = await api('/api/memory/inherited-tasks?' + qs.toString());
+        lastInheritedTasks = res.tasks || [];
+        if (meta) {
+          const s = res.source;
+          meta.textContent = s
+            ? `来源：${s.label}（共 ${s.tasks} 个任务）· 当前展示 ${lastInheritedTasks.length} 条${q ? `（匹配 "${q}"）` : ''}`
+            : '未检测到可继承的历史任务数据库';
+        }
+        if (!lastInheritedTasks.length) {
+          box.innerHTML = '<div class="mono" style="padding:10px;color:var(--muted)">暂无匹配的任务记录</div>';
+          return;
+        }
+        box.innerHTML = lastInheritedTasks.map((t, idx) => `
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)">
+            <div style="min-width:0;flex:1">
+              <div style="font-size:12.5px;font-weight:600">#${t.id} · ${esc(t.title || '(无标题)')} <span class="badge">${esc(t.reason || t.state)}</span> <span class="mono">${esc(t.date)}</span></div>
+              ${t.request && t.request !== t.title ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px;word-break:break-word">${esc(t.request.slice(0, 220))}</div>` : ''}
+            </div>
+            <button type="button" class="sm" data-pin-idx="${idx}">置顶到交接记忆</button>
+          </div>
+        `).join('');
+      } catch (e) {
+        if (meta) meta.textContent = '读取失败: ' + e.message;
+      }
+    }
+    if ($('btn-inherited-search')) $('btn-inherited-search').addEventListener('click', loadInheritedTasks);
+    if ($('inherited-task-q')) {
+      $('inherited-task-q').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') loadInheritedTasks();
+      });
+    }
+    if ($('inherited-tasks-box')) {
+      $('inherited-tasks-box').addEventListener('click', async (e) => {
+        const btn = e.target.closest('button[data-pin-idx]');
+        if (!btn) return;
+        const t = lastInheritedTasks[parseInt(btn.dataset.pinIdx, 10)];
+        if (!t) return;
+        btn.disabled = true;
+        try {
+          const res = await api('/api/memory/handoff/pin-task', { method: 'POST', body: JSON.stringify({ id: t.id, state: t.reason || t.state, date: t.date, title: t.title, request: t.request }) });
+          if (res.vfs_files) renderVfs(res.vfs_files, []);
+          loadOverview(false);
+          showToast(`✓ 已将任务 #${t.id} 置顶到 handoff_memory.md`);
+        } catch (err) { showToast('置顶失败: ' + err.message); }
+        finally { btn.disabled = false; }
+      });
+    }
+    if ($('btn-handoff-extract')) {
+      $('btn-handoff-extract').addEventListener('click', async () => {
+        try {
+          await api('/api/memory/handoff/extract', { method: 'POST', body: JSON.stringify({ send_to_session: true }) });
+          showToast('✓ 已向当前旧号会话发送「提取加密笔记」指令（将自动写入 handoff_memory.md）');
+        } catch (e) { showToast('发送失败: ' + e.message); }
+      });
+    }
+    if ($('btn-handoff-hydrate')) {
+      $('btn-handoff-hydrate').addEventListener('click', async () => {
+        try {
+          await api('/api/memory/handoff/hydrate', { method: 'POST', body: JSON.stringify({ send_to_session: true }) });
+          showToast('✓ 已向当前新号会话发送「同步写入原生记忆」指令');
+        } catch (e) { showToast('同步失败: ' + e.message); }
+      });
+    }
+    if ($('btn-handoff-copy-prompt')) {
+      $('btn-handoff-copy-prompt').addEventListener('click', async () => {
+        try {
+          const res = await api('/api/memory/handoff/extract', { method: 'POST', body: JSON.stringify({ send_to_session: false }) });
+          await navigator.clipboard.writeText(res.prompt || '');
+          showToast('✓ 已复制旧号加密笔记提取提示词');
+        } catch (e) { showToast('复制失败: ' + e.message); }
+      });
+    }
+    if ($('btn-handoff-open-editor')) {
+      $('btn-handoff-open-editor').addEventListener('click', async () => {
+        const vfsTabBtn = document.querySelector('.tab-btn[data-tab="vfs"]');
+        if (vfsTabBtn) vfsTabBtn.click();
+        try {
+          await openVfsFile('handoff_memory.md');
+        } catch (_) {
+          await api('/api/vfs/write', { method: 'POST', body: JSON.stringify({ path: 'handoff_memory.md', contents: '# Cross-Account Memory Handoff\n\n' }) });
+          await loadOverview(false);
+          await openVfsFile('handoff_memory.md');
+        }
+      });
+    }
+    if ($('btn-handoff-import-md') && $('handoff-md-input')) {
+      $('btn-handoff-import-md').addEventListener('click', () => $('handoff-md-input').click());
+      $('handoff-md-input').addEventListener('change', async () => {
+        const fl = $('handoff-md-input').files;
+        if (!fl || !fl.length) return;
+        const files = [];
+        for (const f of fl) files.push({ name: f.name, content: await f.text() });
+        $('handoff-md-input').value = '';
+        try {
+          const res = await api('/api/memory/handoff/import-md', { method: 'POST', body: JSON.stringify({ files, replace: false }) });
+          if (res.vfs_files) renderVfs(res.vfs_files, []);
+          loadOverview(false);
+          showToast(`✓ 已导入 ${files.length} 份 Markdown 到 handoff_memory.md`);
+        } catch (e) { showToast('导入失败: ' + e.message); }
+      });
+    }
 
     async function loadLogs() {
       try {
@@ -1602,10 +1812,15 @@
         $('kpi-last-action').textContent = live.last_action || '等待指令或语音';
         renderPendingReviews(d.pending_reviews);
         renderAuditHistory(d.audit_history);
-        renderAccounts(d.accounts);
-        renderVfs(d.vfs_files, d.tasks);
         lastTaskMemorySummary = d.task_memory || null;
         lastOfficialSkydiveDbs = d.official_skydive_dbs || [];
+        lastMemoryArchives = d.memory_archives || [];
+        lastHandoffDiskPath = d.handoff_disk_path || '';
+        lastHandoffBytes = d.handoff_bytes || 0;
+        if (updateForm) applySettingsToForm(d.settings);
+        else { currentSettings = d.settings || currentSettings; renderMemorySourcesSelect(); }
+        renderAccounts(d.accounts);
+        renderVfs(d.vfs_files, d.tasks);
         renderTaskMemory(lastTaskMemorySummary, d.settings?.task_memory_enabled);
         renderCanvasesAndAnn(d.canvases, d.annotations);
         renderFeedbackAndSessions(d.recent_sessions, d.feedback);
@@ -1617,7 +1832,6 @@
           eb.className = 'badge ' + (elev ? 'ok' : 'warn');
           ebtn.style.display = elev ? 'none' : 'inline-flex';
         }
-        if (updateForm) applySettingsToForm(d.settings);
       } catch (e) { /* keep silent on background poll */ }
     }
 

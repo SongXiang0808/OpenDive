@@ -415,6 +415,8 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         share_official_skydive_db: settings.share_official_skydive_db,
         official_skydive_db_path: settings.official_skydive_db_path,
         official_skydive_account_key: settings.official_skydive_account_key,
+        inherit_memory_on_switch: settings.inherit_memory_on_switch,
+        memory_source_account_key: settings.memory_source_account_key,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

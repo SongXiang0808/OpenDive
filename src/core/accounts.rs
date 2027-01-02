@@ -73,6 +73,12 @@ pub struct AppSettings {
     /// SHA-256 `namespace_for_auth` bound to the shared official Skydive DB (prevents multi-account mixups)
     #[serde(default)]
     pub official_skydive_account_key: Option<String>,
+    /// Automatically inherit plaintext task history & handoff notes when running under a different account
+    #[serde(default = "default_true")]
+    pub inherit_memory_on_switch: bool,
+    /// Optional memory inheritance source (`None` = auto-pick richest archive, `"official"` = official Skydive DB, or a 64-hex account memory key)
+    #[serde(default)]
+    pub memory_source_account_key: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -106,6 +112,8 @@ impl Default for AppSettings {
             share_official_skydive_db: true,
             official_skydive_db_path: None,
             official_skydive_account_key: None,
+            inherit_memory_on_switch: true,
+            memory_source_account_key: None,
         }
     }
 }
@@ -208,6 +216,10 @@ impl StoredAccount {
         "ready"
     }
 
+    pub fn memory_key(&self) -> String {
+        crate::core::task_memory::namespace_for_auth(&self.to_codex_auth())
+    }
+
     pub fn to_public_view(&self, is_active: bool, now: u64) -> PublicAccountView {
         PublicAccountView {
             id: self.id.clone(),
@@ -232,6 +244,7 @@ impl StoredAccount {
             quota: self.quota.clone(),
             is_active,
             status: self.status_tag(now).to_string(),
+            memory_key: self.memory_key(),
         }
     }
 }
@@ -257,6 +270,7 @@ pub struct PublicAccountView {
     pub quota: Option<AccountQuota>,
     pub is_active: bool,
     pub status: String,
+    pub memory_key: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -297,6 +311,7 @@ pub struct SharedAppState {
     pub vfs: Mutex<VfsStore>,
     pub reviews: Arc<ReviewBroker>,
     pub ui_actions: Mutex<VecDeque<String>>,
+    pub pending_prompts: Mutex<VecDeque<String>>,
 }
 
 impl SharedAppState {
@@ -315,6 +330,24 @@ impl SharedAppState {
             vfs: Mutex::new(vfs),
             reviews: Arc::new(ReviewBroker::new()),
             ui_actions: Mutex::new(VecDeque::new()),
+            pending_prompts: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn push_prompt_inject(&self, prompt: impl Into<String>) {
+        if let Ok(mut q) = self.pending_prompts.lock() {
+            if q.len() < 8 {
+                q.push_back(prompt.into());
+            }
+        }
+        self.push_ui_action("steer_or_start_prompt");
+    }
+
+    pub fn drain_prompt_inject(&self) -> Vec<String> {
+        if let Ok(mut q) = self.pending_prompts.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -504,6 +537,10 @@ impl AccountStore {
         if next.active_account_id.is_none() {
             next.active_account_id = self.settings.active_account_id.clone();
         }
+        next.memory_source_account_key = next
+            .memory_source_account_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "auto");
         self.settings = next;
         self.save_settings()?;
         Ok(self.settings.clone())
@@ -613,6 +650,25 @@ impl AccountStore {
         }
         self.settings.active_account_id = Some(id.to_string());
         self.save_settings()
+    }
+
+    /// Switches the active account for 1-click account switching: ensures the target account is
+    /// enabled, clears stale rate-limit cooldown / error markers so it is attempted first, and
+    /// persists both `accounts.json` and `settings.json`.
+    pub fn switch_active(&mut self, id: &str) -> Result<StoredAccount, String> {
+        let acct = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| "Account not found".to_string())?;
+        acct.enabled = true;
+        acct.cooldown_until_unix = None;
+        acct.last_error = None;
+        let cloned = acct.clone();
+        self.settings.active_account_id = Some(id.to_string());
+        self.save_accounts()?;
+        self.save_settings()?;
+        Ok(cloned)
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
@@ -1428,5 +1484,43 @@ mod tests {
         assert_eq!(s.fps, 12);
         assert_eq!(store.rr_cursor, 3);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_switch_active_enables_clears_cooldown_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "opendive_acct_switch_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let mut store = AccountStore::load_from_dir(dir.clone());
+        let jwt_a = "h.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMiLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LWEifSwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.s";
+        let jwt_b = "h.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InRlYW0iLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LWIifSwiZW1haWwiOiJiQGV4YW1wbGUuY29tIn0.s";
+        let raw = format!(
+            r#"[{{"access_token":"{}","account_id":"acct-a","email":"a@example.com"}},{{"access_token":"{}","account_id":"acct-b","email":"b@example.com"}}]"#,
+            jwt_a, jwt_b
+        );
+        let imp = store.import_raw_text(&raw, "test");
+        assert_eq!(imp.imported, 2);
+        let list = store.list_public();
+        assert_eq!(list.len(), 2);
+        assert_ne!(list[0].memory_key, list[1].memory_key);
+
+        let id_b = list[1].id.clone();
+        store.mark_rate_limited(&id_b, "429");
+        store.set_enabled(&id_b, false).unwrap();
+
+        let switched = store.switch_active(&id_b).unwrap();
+        assert_eq!(switched.id, id_b);
+        assert!(switched.enabled);
+        assert!(switched.cooldown_until_unix.is_none());
+        assert_eq!(store.effective_active_id().as_deref(), Some(id_b.as_str()));
+        assert!(store.settings().inherit_memory_on_switch);
+
+        let reloaded = AccountStore::load_from_dir(dir.clone());
+        assert_eq!(
+            reloaded.effective_active_id().as_deref(),
+            Some(id_b.as_str())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

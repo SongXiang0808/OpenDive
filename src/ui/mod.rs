@@ -221,7 +221,11 @@ const CMD_OPEN_PANEL: usize = 136;
 const CMD_OPEN_LOGS: usize = 137;
 const CMD_TOGGLE_TASK_MEMORY: usize = 138;
 const CMD_RELAUNCH_ADMIN: usize = 139;
+const CMD_HANDOFF_EXTRACT: usize = 140;
+const CMD_HANDOFF_HYDRATE: usize = 141;
+const CMD_TOGGLE_INHERIT_MEMORY: usize = 142;
 const CMD_QUIT: usize = 199;
+const CMD_SWITCH_ACCOUNT_BASE: usize = 1000;
 
 #[derive(Clone, Debug)]
 pub struct UiOptions {
@@ -756,21 +760,99 @@ impl AppState {
     }
 
     fn show_context_menu(&mut self, sx: i32, sy: i32) {
-        let settings = self.shared.store.lock().unwrap().settings();
+        let (settings, accounts) = {
+            let store = self.shared.store.lock().unwrap();
+            (store.settings(), store.list_public())
+        };
         let reasoning = self.current_reasoning();
         unsafe {
             let menu = win32::CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            let add = |id: usize, label: &str, checked: bool| {
+            let add_to = |target: win32::HMENU, id: usize, label: &str, checked: bool| {
                 let w = win32::wide(label);
                 let flags = win32::MF_STRING | if checked { win32::MF_CHECKED } else { 0 };
-                win32::AppendMenuW(menu, flags, id, w.as_ptr());
+                win32::AppendMenuW(target, flags, id, w.as_ptr());
             };
-            let sep = || {
-                win32::AppendMenuW(menu, win32::MF_SEPARATOR, 0, ptr::null());
+            let add = |id: usize, label: &str, checked: bool| add_to(menu, id, label, checked);
+            let sep_in = |target: win32::HMENU| {
+                win32::AppendMenuW(target, win32::MF_SEPARATOR, 0, ptr::null());
             };
+            let sep = || sep_in(menu);
+
+            // Top-level quick account switcher & cross-account memory handoff submenu
+            let acct_sub = win32::CreatePopupMenu();
+            if !acct_sub.is_null() {
+                let active_label = accounts
+                    .iter()
+                    .find(|a| a.is_active)
+                    .map(|a| a.label.as_str())
+                    .unwrap_or("未导入（回退 Codex）");
+                if accounts.is_empty() {
+                    let empty_w = win32::wide("暂无账号（点击下方打开控制台导入）");
+                    win32::AppendMenuW(
+                        acct_sub,
+                        win32::MF_STRING | win32::MF_GRAYED,
+                        0,
+                        empty_w.as_ptr(),
+                    );
+                } else {
+                    for (i, a) in accounts.iter().take(60).enumerate() {
+                        let status_cn = match a.status.as_str() {
+                            "ready" => "就绪",
+                            "cooldown" => "限流冷却",
+                            "quota_full" => "额度已满",
+                            "expired" => "已过期",
+                            "expiring" => "即将过期",
+                            "disabled" => "已停用",
+                            other => other,
+                        };
+                        let quota_hint = a
+                            .quota
+                            .as_ref()
+                            .and_then(|q| q.primary_used_percent)
+                            .map(|p| format!(" · 5h:{:.0}%", p))
+                            .unwrap_or_default();
+                        let item_label = format!(
+                            "{} [{}]{}",
+                            a.label, status_cn, quota_hint
+                        );
+                        add_to(acct_sub, CMD_SWITCH_ACCOUNT_BASE + i, &item_label, a.is_active);
+                    }
+                }
+                sep_in(acct_sub);
+                add_to(
+                    acct_sub,
+                    CMD_TOGGLE_INHERIT_MEMORY,
+                    "换号自动继承原账号记忆（推荐）",
+                    settings.inherit_memory_on_switch,
+                );
+                add_to(
+                    acct_sub,
+                    CMD_HANDOFF_EXTRACT,
+                    "① 从当前旧号提取加密笔记 → 交接包",
+                    false,
+                );
+                add_to(
+                    acct_sub,
+                    CMD_HANDOFF_HYDRATE,
+                    "② 将继承记忆写入当前新号原生库",
+                    false,
+                );
+                sep_in(acct_sub);
+                add_to(acct_sub, CMD_OPEN_PANEL, "管理账号池与换号记忆…", false);
+
+                let sub_title = format!("切换账号 ({})", active_label);
+                let sub_title_w = win32::wide(&sub_title);
+                win32::AppendMenuW(
+                    menu,
+                    win32::MF_STRING | win32::MF_POPUP,
+                    acct_sub as usize,
+                    sub_title_w.as_ptr(),
+                );
+                sep();
+            }
 
             add(CMD_REASON_LOW, "推理强度: Low（极速）", reasoning == "low");
             add(CMD_REASON_MED, "推理强度: Medium（均衡）", reasoning == "medium");
@@ -815,6 +897,14 @@ impl AppState {
             let _ = win32::PostMessageW(self.hwnd, win32::WM_NULL, 0, 0);
             win32::DestroyMenu(menu);
 
+            if cmd >= CMD_SWITCH_ACCOUNT_BASE && cmd < CMD_SWITCH_ACCOUNT_BASE + accounts.len().min(60) {
+                let idx = cmd - CMD_SWITCH_ACCOUNT_BASE;
+                if let Some(target) = accounts.get(idx) {
+                    self.on_switch_account(&target.id);
+                }
+                return;
+            }
+
             match cmd {
                 CMD_REASON_LOW => self.set_reasoning("low"),
                 CMD_REASON_MED => self.set_reasoning("medium"),
@@ -828,6 +918,9 @@ impl AppState {
                 CMD_THEME_AUTO => self.set_theme_setting("auto"),
                 CMD_OPEN_NOTES => popups::open_task_notes_window(self.shared.clone()),
                 CMD_TOGGLE_TASK_MEMORY => self.toggle_task_memory(),
+                CMD_TOGGLE_INHERIT_MEMORY => self.toggle_inherit_memory(),
+                CMD_HANDOFF_EXTRACT => self.on_trigger_handoff_extract(),
+                CMD_HANDOFF_HYDRATE => self.on_trigger_handoff_hydrate(),
                 CMD_OPEN_CANVAS => {
                     canvas::canvas_manager().open_or_update(None, Some("Skydive Canvas"), 620, 440, None);
                 }
@@ -845,6 +938,162 @@ impl AppState {
                 _ => {}
             }
         }
+    }
+
+    fn toggle_inherit_memory(&mut self) {
+        if let Ok(mut store) = self.shared.store.lock() {
+            let mut s = store.settings();
+            s.inherit_memory_on_switch = !s.inherit_memory_on_switch;
+            let on = s.inherit_memory_on_switch;
+            let _ = store.update_settings(s);
+            logx::info(
+                "MEM",
+                &format!("Cross-account memory inheritance toggled -> {}", on),
+            );
+        }
+    }
+
+    fn on_switch_account(&mut self, account_id: &str) {
+        let switched = {
+            let mut store = self.shared.store.lock().unwrap();
+            let inherit = store.settings().inherit_memory_on_switch;
+            store.switch_active(account_id).map(|a| (a.display_name(), inherit))
+        };
+        match switched {
+            Ok((label, inherit)) => {
+                let was_active = self.is_active();
+                logx::info(
+                    "ACCT",
+                    &format!(
+                        "Tray/Menu 1-click switch -> {} (was_active={}, inherit_memory={})",
+                        label, was_active, inherit
+                    ),
+                );
+                if was_active {
+                    self.auto_reconnect_times.clear();
+                    self.start_session(String::new());
+                    self.phase = UiPhase::Connecting(format!(
+                        "已切换至 {}，正在重连{}…",
+                        label,
+                        if inherit { "（保留原记忆）" } else { "" }
+                    ));
+                } else {
+                    self.shared.set_live_status("Idle", Some(label.clone()), None);
+                    self.phase = UiPhase::Finished(format!(
+                        "已切换账号：{}{} ",
+                        label,
+                        if inherit { "（将自动继承原记忆）" } else { "" }
+                    ));
+                }
+                self.dirty = true;
+                self.render();
+            }
+            Err(e) => {
+                logx::warn("ACCT", &format!("Account switch failed: {}", e));
+            }
+        }
+    }
+
+    fn on_reconnect_active_account(&mut self) {
+        let (label, inherit) = {
+            let store = self.shared.store.lock().unwrap();
+            let lbl = store
+                .effective_active_id()
+                .and_then(|id| store.get_account(&id))
+                .map(|a| a.display_name())
+                .unwrap_or_else(|| "当前账号".to_string());
+            (lbl, store.settings().inherit_memory_on_switch)
+        };
+        if self.is_active() {
+            self.auto_reconnect_times.clear();
+            logx::info(
+                "ACCT",
+                &format!("Reconnecting live session under switched account {}", label),
+            );
+            self.start_session(String::new());
+            self.phase = UiPhase::Connecting(format!(
+                "已切换至 {}，正在无感重连{}…",
+                label,
+                if inherit { "（保留原记忆）" } else { "" }
+            ));
+        } else {
+            self.shared.set_live_status("Idle", Some(label.clone()), None);
+            self.phase = UiPhase::Finished(format!(
+                "已切换账号：{}{}",
+                label,
+                if inherit { "（将自动继承原记忆）" } else { "" }
+            ));
+        }
+        self.dirty = true;
+        self.render();
+    }
+
+    fn dispatch_or_start_prompt(&mut self, prompt: String) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        if self.is_active() {
+            if let Some(sess) = &self.session {
+                sess.steer(prompt);
+                return;
+            }
+        }
+        self.auto_reconnect_times.clear();
+        self.start_session(prompt);
+    }
+
+    fn on_trigger_handoff_extract(&mut self) {
+        let handoff_path = self.shared.vfs.lock().unwrap().handoff_disk_path();
+        let prompt = crate::core::task_memory::build_extract_handoff_prompt(&handoff_path);
+        logx::info(
+            "MEM",
+            &format!(
+                "Dispatching 1-click encrypted memory extraction -> {}",
+                handoff_path.display()
+            ),
+        );
+        self.dispatch_or_start_prompt(prompt);
+    }
+
+    fn on_trigger_handoff_hydrate(&mut self) {
+        let standing_vfs = {
+            let mut vfs = self.shared.vfs.lock().unwrap();
+            let _ = vfs.sync_handoff_from_disk_if_newer();
+            vfs.build_standing_context(6000)
+        };
+        let (data_dir, settings_snap, active_key) = {
+            let store = self.shared.store.lock().unwrap();
+            let ak = store
+                .effective_active_id()
+                .and_then(|id| store.get_account(&id))
+                .map(|a| a.memory_key())
+                .unwrap_or_default();
+            (store.data_dir().to_path_buf(), store.settings(), ak)
+        };
+        let inherited_brief = crate::core::task_memory::resolve_inheritance_source(
+            &data_dir,
+            &active_key,
+            false,
+            settings_snap.memory_source_account_key.as_deref(),
+            settings_snap.official_skydive_db_path.as_deref(),
+            settings_snap.official_skydive_account_key.as_deref(),
+        )
+        .and_then(|(db, lbl)| {
+            crate::core::task_memory::build_cross_account_task_brief(&db, &lbl, 30, 3000)
+        })
+        .map(|(b, _)| b);
+        if standing_vfs.is_none() && inherited_brief.is_none() {
+            self.phase = UiPhase::Finished("暂无可写入的跨号记忆，请先提取或编辑 handoff_memory.md".to_string());
+            self.dirty = true;
+            self.render();
+            return;
+        }
+        let prompt = crate::core::task_memory::build_hydrate_native_memory_prompt(
+            standing_vfs.as_deref(),
+            inherited_brief.as_deref(),
+        );
+        logx::info("MEM", "Dispatching 1-click native memory hydration to active account");
+        self.dispatch_or_start_prompt(prompt);
     }
 
     fn start_session(&mut self, prompt: String) {
@@ -900,6 +1149,8 @@ impl AppState {
             share_official_skydive_db: settings.share_official_skydive_db,
             official_skydive_db_path: settings.official_skydive_db_path,
             official_skydive_account_key: settings.official_skydive_account_key,
+            inherit_memory_on_switch: settings.inherit_memory_on_switch,
+            memory_source_account_key: settings.memory_source_account_key,
         };
 
         self.session = Some(SessionHandle {
@@ -1117,6 +1368,12 @@ impl AppState {
                     }
                 }
                 "relaunch_elevated" => self.on_relaunch_elevated(),
+                "reconnect_active_account" => self.on_reconnect_active_account(),
+                "steer_or_start_prompt" => {
+                    for p in self.shared.drain_prompt_inject() {
+                        self.dispatch_or_start_prompt(p);
+                    }
+                }
                 _ => {}
             }
         }

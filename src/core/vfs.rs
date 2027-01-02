@@ -20,6 +20,7 @@ use uuid::Uuid;
 const DEFAULT_PREFERENCES_CONTENT: &str = "# OpenDive Preferences\n\n- Language: zh-CN / en-US\n- High-risk operations require explicit confirmation.\n";
 const DEFAULT_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nLong-term notes and user preferences remembered across Skydive tasks.\n";
 const RESET_MEMORY_CONTENT: &str = "# OpenDive Memory\n\nMemory reset by user.\n";
+pub const HANDOFF_MEMORY_PATH: &str = "handoff_memory.md";
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -520,8 +521,136 @@ impl VfsStore {
         self.ws.tasks.clone()
     }
 
+    pub fn handoff_disk_path(&self) -> PathBuf {
+        self.data_dir.join("vfs").join(HANDOFF_MEMORY_PATH)
+    }
+
+    /// Reloads `%APPDATA%\OpenDive\vfs\handoff_memory.md` into `VfsStore` if an external editor
+    /// or a live Skydive extraction session updated the file on disk.
+    pub fn sync_handoff_from_disk_if_newer(&mut self) -> bool {
+        let disk_path = self.handoff_disk_path();
+        let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            return false;
+        }
+        let disk_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let existing_mtime = self
+            .ws
+            .files
+            .get(HANDOFF_MEMORY_PATH)
+            .map(|f| f.touched_unix)
+            .unwrap_or(0);
+        let needs_reload = !self.ws.files.contains_key(HANDOFF_MEMORY_PATH)
+            || disk_mtime > existing_mtime;
+        if !needs_reload {
+            return false;
+        }
+        let Ok(contents) = fs::read_to_string(&disk_path) else {
+            return false;
+        };
+        let normalized = contents.trim_start_matches('\u{feff}').to_string();
+        if let Some(prev) = self.ws.files.get(HANDOFF_MEMORY_PATH) {
+            if prev.contents == normalized {
+                return false;
+            }
+        }
+        self.ws.files.insert(
+            HANDOFF_MEMORY_PATH.to_string(),
+            VfsFileEntry {
+                path: HANDOFF_MEMORY_PATH.to_string(),
+                task_id: 0,
+                contents: normalized,
+                touched_unix: disk_mtime.max(now_unix_secs()),
+            },
+        );
+        let _ = self.sync_disk();
+        true
+    }
+
+    /// Appends a pinned historical task entry from another account into `handoff_memory.md`.
+    pub fn append_pinned_handoff_task(
+        &mut self,
+        id: u64,
+        state: &str,
+        date_str: &str,
+        title: &str,
+        request: &str,
+    ) -> Result<VfsFileEntry, String> {
+        self.sync_handoff_from_disk_if_newer();
+        let clean_title: String = title
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .chars()
+            .take(180)
+            .collect();
+        let clean_req: String = request
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .chars()
+            .take(260)
+            .collect();
+        let mut line = format!("- #{} [{} · {}] {}", id, state, date_str, clean_title);
+        if !clean_req.is_empty() && clean_req != clean_title {
+            line.push_str(&format!(" — {}", clean_req));
+        }
+        if !self.ws.files.contains_key(HANDOFF_MEMORY_PATH) {
+            let initial = format!(
+                "# Cross-Account Memory Handoff\n\n## Pinned Previous Tasks\n{}\n",
+                line
+            );
+            return self.write_file(HANDOFF_MEMORY_PATH, initial);
+        }
+        if let Some(cur) = self.ws.files.get(HANDOFF_MEMORY_PATH) {
+            if cur.contents.contains(&format!("- #{} ", id)) {
+                return Ok(cur.clone());
+            }
+        }
+        self.append_file(HANDOFF_MEMORY_PATH, &line)
+    }
+
+    /// Imports Markdown text (from exported docs like `user_memory.md` / `Skydive-preferences.md`)
+    /// into `handoff_memory.md` (either replacing or appending with a section header).
+    pub fn import_handoff_markdown(
+        &mut self,
+        source_name: Option<&str>,
+        markdown: &str,
+        replace: bool,
+    ) -> Result<VfsFileEntry, String> {
+        self.sync_handoff_from_disk_if_newer();
+        let clean = markdown.trim_start_matches('\u{feff}').trim();
+        if clean.is_empty() {
+            return Err("Markdown content is empty.".to_string());
+        }
+        if clean.len() > 2 * 1024 * 1024 {
+            return Err("Markdown exceeds 2 MiB VFS limit.".to_string());
+        }
+        let header = source_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("## Imported from {}\n\n", n))
+            .unwrap_or_default();
+        if replace || !self.ws.files.contains_key(HANDOFF_MEMORY_PATH) {
+            let body = if header.is_empty() {
+                format!("{}\n", clean)
+            } else {
+                format!("# Cross-Account Memory Handoff\n\n{}{}\n", header, clean)
+            };
+            self.write_file(HANDOFF_MEMORY_PATH, body)
+        } else {
+            let block = format!("\n{}{}\n", header, clean);
+            self.append_file(HANDOFF_MEMORY_PATH, &block)
+        }
+    }
+
     /// Builds optional standing instructions from customized user VFS files (`preferences.md`,
-    /// `memory.md`, and root-level notes) for Skydive's native `session.context` field.
+    /// `memory.md`, `handoff_memory.md`, and root-level notes) for Skydive's native `session.context` field.
     /// Untouched default templates are skipped so fresh installs send no noise.
     pub fn build_standing_context(&self, max_chars: usize) -> Option<String> {
         if max_chars == 0 {
@@ -551,8 +680,15 @@ impl VfsStore {
         if let Some(m) = self.ws.files.get("memory.md") {
             push_if_custom("memory.md", m);
         }
+        if let Some(h) = self.ws.files.get(HANDOFF_MEMORY_PATH) {
+            push_if_custom(HANDOFF_MEMORY_PATH, h);
+        }
         for (path, entry) in &self.ws.files {
-            if path == "preferences.md" || path == "memory.md" || path.contains('/') {
+            if path == "preferences.md"
+                || path == "memory.md"
+                || path == HANDOFF_MEMORY_PATH
+                || path.contains('/')
+            {
                 continue;
             }
             push_if_custom(path, entry);
@@ -957,6 +1093,62 @@ mod tests {
 
         store.delete_native_task(42);
         assert!(store.list_tasks().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_handoff_memory_disk_sync_pin_and_standing_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "opendive_vfs_handoff_{}",
+            Uuid::new_v4().simple()
+        ));
+        let mut store = VfsStore::load_from_dir(dir.clone());
+
+        // Pinning a task creates handoff_memory.md and deduplicates repeated pins
+        let entry = store
+            .append_pinned_handoff_task(
+                901,
+                "paused",
+                "2027-01-02",
+                "Migrate memory",
+                "Carry habits to new account",
+            )
+            .unwrap();
+        assert_eq!(entry.path, HANDOFF_MEMORY_PATH);
+        assert!(entry.contents.contains("#901"));
+        let entry_dup = store
+            .append_pinned_handoff_task(
+                901,
+                "paused",
+                "2027-01-02",
+                "Migrate memory",
+                "Carry habits to new account",
+            )
+            .unwrap();
+        assert_eq!(entry_dup.contents.matches("#901").count(), 1);
+
+        // Importing Markdown appends cleanly and appears in standing_context
+        store
+            .import_handoff_markdown(Some("user_memory.md"), "总是先用中文标注回复。", false)
+            .unwrap();
+        let ctx = store.build_standing_context(4000).unwrap();
+        assert!(ctx.contains("[handoff_memory.md]"));
+        assert!(ctx.contains("总是先用中文标注回复。"));
+        assert!(ctx.contains("#901"));
+
+        // External write to disk handoff_memory.md is picked up by sync_handoff_from_disk_if_newer
+        let disk_path = store.handoff_disk_path();
+        if let Some(ent) = store.ws.files.get_mut(HANDOFF_MEMORY_PATH) {
+            ent.touched_unix = 1;
+        }
+        fs::write(&disk_path, "# Updated externally\nNew preference line\n").unwrap();
+        assert!(store.sync_handoff_from_disk_if_newer());
+        assert!(store
+            .read_file(HANDOFF_MEMORY_PATH)
+            .unwrap()
+            .contents
+            .contains("New preference line"));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

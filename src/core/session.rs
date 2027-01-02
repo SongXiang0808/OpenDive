@@ -85,6 +85,10 @@ pub struct SessionConfig {
     pub official_skydive_db_path: Option<String>,
     /// Account `namespace_for_auth` bound to the shared official Skydive DB.
     pub official_skydive_account_key: Option<String>,
+    /// Automatically inherit plaintext task history when running under a different account.
+    pub inherit_memory_on_switch: bool,
+    /// Optional explicit memory inheritance source (`None` = auto, `"official"`, or 64-hex account key).
+    pub memory_source_account_key: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -115,6 +119,8 @@ impl Default for SessionConfig {
             share_official_skydive_db: false,
             official_skydive_db_path: None,
             official_skydive_account_key: None,
+            inherit_memory_on_switch: true,
+            memory_source_account_key: None,
         }
     }
 }
@@ -262,11 +268,110 @@ fn prepare_official_offer(
     standing_context: Option<&str>,
     offer_sdp: &str,
 ) -> (Value, Option<TaskMemorySession>) {
+    let mem_dir = data_dir.join("task_memory");
+    let mem_key = task_memory::namespace_for_auth(codex_auth);
+
+    let opened_mem = if !cfg.task_memory_enabled {
+        logx::info(
+            "MEM",
+            "Native task memory disabled by settings (standing memory.md/preferences.md still active)",
+        );
+        None
+    } else {
+        let open_res = if cfg.share_official_skydive_db {
+            let bound_matches = cfg
+                .official_skydive_account_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|bound| bound == mem_key);
+            if !bound_matches {
+                logx::info(
+                    "MEM",
+                    "Current account differs from bound official Skydive DB account; using isolated OpenDive SQLite WAL",
+                );
+                TaskMemorySession::open(&mem_dir, &mem_key)
+            } else if let Some(official_path) =
+                task_memory::resolve_official_skydive_db(cfg.official_skydive_db_path.as_deref())
+            {
+                let backup_dir = mem_dir.join("official_backups");
+                match TaskMemorySession::open_official_v4(&official_path, &backup_dir) {
+                    Ok(mem) => Ok(mem),
+                    Err(e) => {
+                        logx::warn(
+                            "MEM",
+                            &format!(
+                                "Shared official Skydive DB unavailable ({}); falling back to isolated OpenDive SQLite WAL",
+                                e
+                            ),
+                        );
+                        TaskMemorySession::open(&mem_dir, &mem_key)
+                    }
+                }
+            } else {
+                logx::warn(
+                    "MEM",
+                    "No official Skydive primary.sqlite3 detected; using isolated OpenDive SQLite WAL",
+                );
+                TaskMemorySession::open(&mem_dir, &mem_key)
+            }
+        } else {
+            TaskMemorySession::open(&mem_dir, &mem_key)
+        };
+        match open_res {
+            Ok(m) => Some(m),
+            Err(e) => {
+                logx::warn("MEM", &format!("Task memory unavailable: {}", e));
+                None
+            }
+        }
+    };
+
+    // Cross-account plaintext task inheritance: when running under a different account that does
+    // not own the primary memory archive, attach a read-only digest of the source account's newest
+    // & unfinished plaintext tasks into standing context (without touching or poisoning its DB).
+    let using_official_db = opened_mem.as_ref().is_some_and(|m| m.is_official_shared());
+    let mut combined_standing: Option<String> = standing_context
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if cfg.inherit_memory_on_switch {
+        if let Some((source_db, source_label)) = task_memory::resolve_inheritance_source(
+            data_dir,
+            &mem_key,
+            using_official_db,
+            cfg.memory_source_account_key.as_deref(),
+            cfg.official_skydive_db_path.as_deref(),
+            cfg.official_skydive_account_key.as_deref(),
+        ) {
+            if let Some((brief, count)) =
+                task_memory::build_cross_account_task_brief(&source_db, &source_label, 40, 3800)
+            {
+                logx::info(
+                    "MEM",
+                    &format!(
+                        "Cross-account memory inheritance active: injected {} plaintext task(s) from {} (current_rev={})",
+                        count,
+                        source_label,
+                        opened_mem.as_ref().map(|m| m.revision()).unwrap_or(0),
+                    ),
+                );
+                match combined_standing {
+                    Some(ref mut s) => {
+                        s.push_str("\n\n");
+                        s.push_str(&brief);
+                    }
+                    None => combined_standing = Some(brief),
+                }
+            }
+        }
+    }
+
     let ctx = signaling::build_official_skydive_context(
         cfg.width,
         cfg.height,
         !cfg.prompt.trim().is_empty(),
-        standing_context,
+        combined_standing.as_deref(),
     );
     let mut payload = signaling::build_official_bootstrap_payload(
         &cfg.prompt,
@@ -275,59 +380,9 @@ fn prepare_official_offer(
         &cfg.reasoning,
         Some(&ctx),
     );
-    if !cfg.task_memory_enabled {
-        logx::info(
-            "MEM",
-            "Native task memory disabled by settings (standing memory.md/preferences.md still active)",
-        );
-        return (payload, None);
-    }
-    let mem_dir = data_dir.join("task_memory");
-    let mem_key = task_memory::namespace_for_auth(codex_auth);
 
-    let open_res = if cfg.share_official_skydive_db {
-        let bound_matches = cfg
-            .official_skydive_account_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none_or(|bound| bound == mem_key);
-        if !bound_matches {
-            logx::info(
-                "MEM",
-                "Current account differs from bound official Skydive DB account; using isolated OpenDive SQLite WAL",
-            );
-            TaskMemorySession::open(&mem_dir, &mem_key)
-        } else if let Some(official_path) =
-            task_memory::resolve_official_skydive_db(cfg.official_skydive_db_path.as_deref())
-        {
-            let backup_dir = mem_dir.join("official_backups");
-            match TaskMemorySession::open_official_v4(&official_path, &backup_dir) {
-                Ok(mem) => Ok(mem),
-                Err(e) => {
-                    logx::warn(
-                        "MEM",
-                        &format!(
-                            "Shared official Skydive DB unavailable ({}); falling back to isolated OpenDive SQLite WAL",
-                            e
-                        ),
-                    );
-                    TaskMemorySession::open(&mem_dir, &mem_key)
-                }
-            }
-        } else {
-            logx::warn(
-                "MEM",
-                "No official Skydive primary.sqlite3 detected; using isolated OpenDive SQLite WAL",
-            );
-            TaskMemorySession::open(&mem_dir, &mem_key)
-        }
-    } else {
-        TaskMemorySession::open(&mem_dir, &mem_key)
-    };
-
-    match open_res {
-        Ok(mut mem) => {
+    match opened_mem {
+        Some(mut mem) => {
             let mut candidate_session = payload["session"].clone();
             match mem.extend_offer(&mut candidate_session) {
                 Ok(()) => {
@@ -356,10 +411,7 @@ fn prepare_official_offer(
                 }
             }
         }
-        Err(e) => {
-            logx::warn("MEM", &format!("Task memory unavailable: {}", e));
-            (payload, None)
-        }
+        None => (payload, None),
     }
 }
 
@@ -985,11 +1037,10 @@ pub async fn run_session(
         (list, settings.auto_refresh, px, ep, key, dir)
     };
     let standing_context: Option<String> = if !is_custom_webrtc {
-        shared_state
-            .vfs
-            .lock()
-            .ok()
-            .and_then(|vfs| vfs.build_standing_context(6000))
+        shared_state.vfs.lock().ok().and_then(|mut vfs| {
+            let _ = vfs.sync_handoff_from_disk_if_newer();
+            vfs.build_standing_context(8500)
+        })
     } else {
         None
     };

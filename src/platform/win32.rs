@@ -146,6 +146,7 @@ pub const WM_CTLCOLORBTN: UINT = 0x0135;
 pub const MF_STRING: UINT = 0x0000;
 pub const MF_GRAYED: UINT = 0x0001;
 pub const MF_CHECKED: UINT = 0x0008;
+pub const MF_POPUP: UINT = 0x0010;
 pub const MF_SEPARATOR: UINT = 0x0800;
 pub const TPM_LEFTALIGN: UINT = 0x0000;
 pub const TPM_RIGHTBUTTON: UINT = 0x0002;

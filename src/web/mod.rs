@@ -276,6 +276,40 @@ struct TogglePayload {
 }
 
 #[derive(Deserialize)]
+struct SwitchAccountPayload {
+    #[serde(default = "default_true_web")]
+    reconnect: bool,
+}
+
+fn default_true_web() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct PinTaskPayload {
+    id: u64,
+    state: String,
+    date: String,
+    title: String,
+    request: String,
+}
+
+#[derive(Deserialize)]
+struct ImportHandoffMdPayload {
+    source_name: Option<String>,
+    markdown: Option<String>,
+    files: Option<Vec<ImportFileEntry>>,
+    #[serde(default)]
+    replace: bool,
+}
+
+#[derive(Deserialize)]
+struct HandoffDispatchPayload {
+    #[serde(default = "default_true_web")]
+    send_to_session: bool,
+}
+
+#[derive(Deserialize)]
 struct LoraProbePayload {
     endpoint: Option<String>,
     api_key: Option<String>,
@@ -420,14 +454,35 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             .await;
         }
         ("GET", "/api/overview") => {
-            let task_memory_dir = state.store.lock().unwrap().data_dir().join("task_memory");
+            let (data_dir, settings_snap, account_labels) = {
+                let store = state.store.lock().unwrap();
+                let labels: Vec<(String, String)> = store
+                    .list_public()
+                    .into_iter()
+                    .map(|a| (a.memory_key, a.label))
+                    .collect();
+                (store.data_dir().to_path_buf(), store.settings(), labels)
+            };
+            let task_memory_dir = data_dir.join("task_memory");
             let task_memory = crate::core::task_memory::inspect_all(&task_memory_dir);
             let official_skydive_dbs = crate::core::task_memory::discover_official_skydive_dbs();
+            let memory_archives = crate::core::task_memory::list_all_memory_archives(
+                &data_dir,
+                settings_snap.official_skydive_db_path.as_deref(),
+                settings_snap.official_skydive_account_key.as_deref(),
+                &account_labels,
+            );
             let payload = {
                 let store = state.store.lock().unwrap();
                 let live = state.live.lock().unwrap().clone();
                 let panel_url = state.panel_url();
-                let vfs = state.vfs.lock().unwrap();
+                let mut vfs = state.vfs.lock().unwrap();
+                let _ = vfs.sync_handoff_from_disk_if_newer();
+                let handoff_disk_path = vfs.handoff_disk_path().to_string_lossy().into_owned();
+                let handoff_bytes = vfs
+                    .read_file(crate::core::vfs::HANDOFF_MEMORY_PATH)
+                    .map(|f| f.contents.len())
+                    .unwrap_or(0);
                 json!({
                     "panel_url": panel_url,
                     "data_dir": store.data_dir().to_string_lossy(),
@@ -441,6 +496,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                     "tasks": vfs.list_tasks(),
                     "task_memory": task_memory,
                     "official_skydive_dbs": official_skydive_dbs,
+                    "memory_archives": memory_archives,
+                    "handoff_disk_path": handoff_disk_path,
+                    "handoff_bytes": handoff_bytes,
                     "working_title": vfs.working_title(),
                     "recent_sessions": vfs.recent_sessions(),
                     "feedback": vfs.list_feedback(),
@@ -483,7 +541,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         }
         ("GET", "/api/vfs/read") => {
             let path = query_param(&req.query, "path").unwrap_or_default();
-            let res = state.vfs.lock().unwrap().read_file(&path);
+            let res = {
+                let mut vfs = state.vfs.lock().unwrap();
+                if path.trim().eq_ignore_ascii_case(crate::core::vfs::HANDOFF_MEMORY_PATH) {
+                    let _ = vfs.sync_handoff_from_disk_if_newer();
+                }
+                vfs.read_file(&path)
+            };
             match res {
                 Ok(entry) => write_json(&mut stream, 200, &json!({ "file": entry })).await,
                 Err(e) => write_json(&mut stream, 404, &json!({ "error": e })).await,
@@ -567,6 +631,252 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                 }
                 Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
             }
+        }
+        ("GET", "/api/memory/inherited-tasks") => {
+            let source_q = query_param(&req.query, "source");
+            let q = query_param(&req.query, "q");
+            let limit = query_param(&req.query, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(80)
+                .clamp(1, 300);
+            let (data_dir, settings_snap, labels) = {
+                let store = state.store.lock().unwrap();
+                let l: Vec<(String, String)> = store
+                    .list_public()
+                    .into_iter()
+                    .map(|a| (a.memory_key, a.label))
+                    .collect();
+                (store.data_dir().to_path_buf(), store.settings(), l)
+            };
+            let archives = crate::core::task_memory::list_all_memory_archives(
+                &data_dir,
+                settings_snap.official_skydive_db_path.as_deref(),
+                settings_snap.official_skydive_account_key.as_deref(),
+                &labels,
+            );
+            let chosen_id = source_q
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "auto")
+                .or_else(|| {
+                    settings_snap
+                        .memory_source_account_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "auto")
+                });
+            let chosen = chosen_id
+                .and_then(|sid| {
+                    archives.iter().find(|a| {
+                        a.source_id == sid || a.account_key.as_deref() == Some(sid)
+                    })
+                })
+                .or_else(|| archives.first());
+            match chosen {
+                Some(arch) => {
+                    match crate::core::task_memory::extract_plaintext_tasks_from_db(
+                        std::path::Path::new(&arch.path),
+                        limit,
+                        q.as_deref(),
+                    ) {
+                        Ok(tasks) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                &json!({
+                                    "source": arch,
+                                    "tasks": tasks,
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
+                    }
+                }
+                None => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "source": null, "tasks": [] }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/api/memory/handoff/pin-task") => {
+            match serde_json::from_slice::<PinTaskPayload>(&req.body) {
+                Ok(p) => {
+                    let res = {
+                        let mut vfs = state.vfs.lock().unwrap();
+                        vfs.append_pinned_handoff_task(
+                            p.id,
+                            &p.state,
+                            &p.date,
+                            &p.title,
+                            &p.request,
+                        )
+                        .map(|f| (f, vfs.list_files(None)))
+                    };
+                    match res {
+                        Ok((file, vfs_files)) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                &json!({ "ok": true, "file": file, "vfs_files": vfs_files }),
+                            )
+                            .await;
+                        }
+                        Err(e) => write_json(&mut stream, 400, &json!({ "error": e })).await,
+                    }
+                }
+                Err(e) => write_json(&mut stream, 400, &json!({ "error": e.to_string() })).await,
+            }
+        }
+        ("POST", "/api/memory/handoff/import-md") => {
+            match serde_json::from_slice::<ImportHandoffMdPayload>(&req.body) {
+                Ok(p) => {
+                    let res = {
+                        let mut vfs = state.vfs.lock().unwrap();
+                        let mut last_file = None;
+                        let mut err = None;
+                        let mut first = true;
+                        if let Some(files) = p.files {
+                            for f in files {
+                                match vfs.import_handoff_markdown(
+                                    Some(&f.name),
+                                    &f.content,
+                                    p.replace && first,
+                                ) {
+                                    Ok(ent) => {
+                                        last_file = Some(ent);
+                                        first = false;
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if err.is_none() {
+                            if let Some(md) = p.markdown.filter(|s| !s.trim().is_empty()) {
+                                match vfs.import_handoff_markdown(
+                                    p.source_name.as_deref(),
+                                    &md,
+                                    p.replace && first,
+                                ) {
+                                    Ok(ent) => last_file = Some(ent),
+                                    Err(e) => err = Some(e),
+                                }
+                            }
+                        }
+                        match (err, last_file) {
+                            (Some(e), _) => Err(e),
+                            (None, Some(f)) => Ok((f, vfs.list_files(None))),
+                            (None, None) => Err("No Markdown content provided.".to_string()),
+                        }
+                    };
+                    match res {
+                        Ok((file, vfs_files)) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                &json!({ "ok": true, "file": file, "vfs_files": vfs_files }),
+                            )
+                            .await;
+                        }
+                        Err(e) => write_json(&mut stream, 400, &json!({ "error": e })).await,
+                    }
+                }
+                Err(e) => write_json(&mut stream, 400, &json!({ "error": e.to_string() })).await,
+            }
+        }
+        ("POST", "/api/memory/handoff/extract") => {
+            let payload: HandoffDispatchPayload = serde_json::from_slice(&req.body)
+                .unwrap_or(HandoffDispatchPayload {
+                    send_to_session: true,
+                });
+            let handoff_path = {
+                let vfs = state.vfs.lock().unwrap();
+                vfs.handoff_disk_path()
+            };
+            let prompt = crate::core::task_memory::build_extract_handoff_prompt(&handoff_path);
+            if payload.send_to_session {
+                state.push_prompt_inject(prompt.clone());
+            }
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "dispatched": payload.send_to_session,
+                    "handoff_disk_path": handoff_path.to_string_lossy(),
+                    "prompt": prompt,
+                }),
+            )
+            .await;
+        }
+        ("POST", "/api/memory/handoff/hydrate") => {
+            let payload: HandoffDispatchPayload = serde_json::from_slice(&req.body)
+                .unwrap_or(HandoffDispatchPayload {
+                    send_to_session: true,
+                });
+            let standing_vfs = {
+                let mut vfs = state.vfs.lock().unwrap();
+                let _ = vfs.sync_handoff_from_disk_if_newer();
+                vfs.build_standing_context(6000)
+            };
+            let (data_dir, settings_snap, active_key) = {
+                let store = state.store.lock().unwrap();
+                let ak = store
+                    .effective_active_id()
+                    .and_then(|id| store.get_account(&id))
+                    .map(|a| a.memory_key())
+                    .unwrap_or_default();
+                (store.data_dir().to_path_buf(), store.settings(), ak)
+            };
+            let inherited_brief = crate::core::task_memory::resolve_inheritance_source(
+                &data_dir,
+                &active_key,
+                false,
+                settings_snap.memory_source_account_key.as_deref(),
+                settings_snap.official_skydive_db_path.as_deref(),
+                settings_snap.official_skydive_account_key.as_deref(),
+            )
+            .and_then(|(db, lbl)| {
+                crate::core::task_memory::build_cross_account_task_brief(&db, &lbl, 30, 3000)
+            })
+            .map(|(b, _)| b);
+
+            if standing_vfs.is_none() && inherited_brief.is_none() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "error": "没有可同步的共享记忆或原账号任务记录，请先提取或编辑 handoff_memory.md。" }),
+                )
+                .await;
+                return Ok(());
+            }
+
+            let prompt = crate::core::task_memory::build_hydrate_native_memory_prompt(
+                standing_vfs.as_deref(),
+                inherited_brief.as_deref(),
+            );
+            if payload.send_to_session {
+                state.push_prompt_inject(prompt.clone());
+            }
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "dispatched": payload.send_to_session,
+                    "has_standing_vfs": standing_vfs.is_some(),
+                    "has_inherited_tasks": inherited_brief.is_some(),
+                    "prompt": prompt,
+                }),
+            )
+            .await;
         }
         ("POST", "/api/canvases/open") => {
             let p: CanvasOpenPayload = serde_json::from_slice(&req.body).unwrap_or(CanvasOpenPayload {
@@ -840,6 +1150,46 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                     match res {
                         Ok(accounts) => {
                             write_json(&mut stream, 200, &json!({ "accounts": accounts })).await
+                        }
+                        Err(e) => write_json(&mut stream, 404, &json!({ "error": e })).await,
+                    }
+                }
+                ("POST", Some("switch")) => {
+                    let p: SwitchAccountPayload = serde_json::from_slice(&req.body)
+                        .unwrap_or(SwitchAccountPayload { reconnect: true });
+                    let res = {
+                        let mut store = state.store.lock().unwrap();
+                        store.switch_active(id).map(|switched| {
+                            let accounts = store.list_public();
+                            let settings = store.settings();
+                            (switched, accounts, settings)
+                        })
+                    };
+                    match res {
+                        Ok((switched, accounts, settings)) => {
+                            let label = switched.display_name();
+                            logx::info(
+                                "ACCT",
+                                &format!(
+                                    "1-click account switch -> {} (reconnect={}, inherit_memory={})",
+                                    label, p.reconnect, settings.inherit_memory_on_switch
+                                ),
+                            );
+                            if p.reconnect {
+                                state.push_ui_action("reconnect_active_account");
+                            }
+                            write_json(
+                                &mut stream,
+                                200,
+                                &json!({
+                                    "ok": true,
+                                    "switched_to": label,
+                                    "reconnecting": p.reconnect,
+                                    "accounts": accounts,
+                                    "settings": settings,
+                                }),
+                            )
+                            .await
                         }
                         Err(e) => write_json(&mut stream, 404, &json!({ "error": e })).await,
                     }
