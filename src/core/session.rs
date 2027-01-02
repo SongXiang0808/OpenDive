@@ -450,7 +450,7 @@ fn prepare_official_offer(
                     logx::info(
                         "MEM",
                         &format!(
-                            "Attached {} task memory (rev={}, resume={}, tasks={}, items={}, db={})",
+                            "Attached {} task memory (rev={}, resume={}, tasks={}, items={}, remaining={}, db={})",
                             if mem.is_official_shared() {
                                 "SHARED official Skydive"
                             } else {
@@ -460,6 +460,7 @@ fn prepare_official_offer(
                             mem.is_resuming(),
                             mem.task_count(),
                             mem.item_count(),
+                            mem.advertised_remaining_items(),
                             mem.db_path().display(),
                         ),
                     );
@@ -2365,35 +2366,12 @@ pub async fn run_session(
                 let failed_or_interrupted =
                     outcome.status == "failed" || outcome.status == "interrupted";
                 if !rc.command_id.starts_with("spec_") {
-                    let wire_output = if !is_custom_webrtc {
-                        if terminal_kind == "inspect" {
-                            None
-                        } else {
-                            outcome.output.and_then(|mut o| {
-                                if let Some(m) = o.as_object_mut() {
-                                    for k in [
-                                        "commit_state",
-                                        "actual_frame",
-                                        "commit_uncertain",
-                                        "motion_outcome",
-                                        "not_executed",
-                                        "reason",
-                                        "requested_frame",
-                                        "simulated",
-                                        "uncertain_effect",
-                                    ] {
-                                        m.remove(k);
-                                    }
-                                    if m.is_empty() {
-                                        return None;
-                                    }
-                                }
-                                Some(o)
-                            })
-                        }
-                    } else {
-                        outcome.output
-                    };
+                    let wire_output = official_wire_command_output(
+                        is_custom_webrtc,
+                        terminal_kind,
+                        failed_or_interrupted,
+                        outcome.output,
+                    );
                     results.push(CommandResult {
                         turn_epoch:rc.turn_epoch,command_id:rc.command_id,
                         status: outcome.status,
@@ -4754,6 +4732,46 @@ mod tests {
     }
 }
 
+/// Sanitizes `CommandResult.output` for the official OpenAI Skydive computer-profile schema.
+/// Official Skydive rejects custom `output` objects on `failed` / `interrupted` command results
+/// (e.g. `elevated_window` UIPI metadata or `confirm_cancelled`) with
+/// `Expected a valid computer-profile event.`, while succeeded structured commands (`confirm`,
+/// `canvas.list`, `vfs`) and custom WebRTC endpoints retain their payload.
+fn official_wire_command_output(
+    is_custom_webrtc: bool,
+    terminal_kind: &str,
+    failed_or_interrupted: bool,
+    output: Option<Value>,
+) -> Option<Value> {
+    if is_custom_webrtc {
+        return output;
+    }
+    if terminal_kind == "inspect" || failed_or_interrupted {
+        return None;
+    }
+    output.and_then(|mut o| {
+        if let Some(m) = o.as_object_mut() {
+            for k in [
+                "commit_state",
+                "actual_frame",
+                "commit_uncertain",
+                "motion_outcome",
+                "not_executed",
+                "reason",
+                "requested_frame",
+                "simulated",
+                "uncertain_effect",
+            ] {
+                m.remove(k);
+            }
+            if m.is_empty() {
+                return None;
+            }
+        }
+        Some(o)
+    })
+}
+
 const REVIEW_REPLACEMENT:&str="只在当前浏览器网页顶部的普通搜索框内，点击并选中已有搜索词，停下等待新词。若无法确定搜索框则停止。";
 fn review_current(turn:u64,now:u64,generation:u64,current:u64,age:Duration,idle:bool)->bool{
  turn>0&&turn==now&&generation==current&&age<Duration::from_secs(45)&&idle
@@ -4802,5 +4820,30 @@ a=candidate:3 1 udp 1686052607 2001:db8::1 50000 typ srflx\r\n";
     assert_eq!(
         summary,
         "v4=3 v6=1 udp=3 tcp=1 host=3 srflx=1 relay=0"
+    );
+}
+
+#[test]
+fn test_official_wire_command_output_strips_failed_and_interrupted_payloads() {
+    let elevated = json!({
+        "foreground_exe": "taskmgr.exe",
+        "requires_elevation": true,
+        "message": "UIPI blocked"
+    });
+    assert!(official_wire_command_output(false, "click", true, Some(elevated.clone())).is_none());
+    assert!(official_wire_command_output(
+        false,
+        "confirm",
+        true,
+        Some(json!({"review": "cancelled", "not_executed": true}))
+    )
+    .is_none());
+    assert_eq!(
+        official_wire_command_output(false, "confirm", false, Some(json!({"review": "elapsed"}))),
+        Some(json!({"review": "elapsed"}))
+    );
+    assert_eq!(
+        official_wire_command_output(true, "click", true, Some(elevated.clone())),
+        Some(elevated)
     );
 }

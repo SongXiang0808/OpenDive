@@ -52,10 +52,15 @@ const DEFAULT_MAX_HISTORY_BYTES: usize = 128 << 20;
 const MAX_LEGACY_JSON_BYTES: usize = 32 << 20;
 const MAX_SNAPSHOT_BYTES: usize = 7 << 20;
 const MAX_OFFER_BYTES: usize = 8 << 20;
-/// Official Skydive routinely stores 1,000+ tasks and 140,000+ history items in SQLite WAL.
-/// 250,000 provides generous headroom, and excess/expired items are pruned automatically
-/// rather than failing live commits.
-const MAX_ITEMS: usize = 250_000;
+/// Official Skydive routinely stores 1,000+ tasks and 250,000+ history items in SQLite WAL
+/// over a 30-day retention window. 2,000,000 provides generous headroom, and excess/expired
+/// items are pruned automatically rather than failing live commits.
+const MAX_ITEMS: usize = 2_000_000;
+/// Protocol-safe upper bound for `session.history.remaining_items` advertised in the offer.
+/// `250_000` is verified accepted on OpenAI's endpoint (fresh archive) and stays far above
+/// `MAX_STREAM_PAGES * PAGE_ITEMS` (`20,000`) while preventing `streamed_items > remaining_items`
+/// (`protocol_error: Invalid session stream.`) once an archive grows past 245,000 items.
+const MAX_ADVERTISED_REMAINING_ITEMS: usize = 250_000;
 const MAX_RECENT_COMMITS: usize = 128;
 const RETENTION_DAYS: u64 = 30;
 
@@ -1521,6 +1526,9 @@ pub struct TaskMemorySession {
     archive: ArchiveState,
     /// Revision at connect time so `memory.history.request` pages stay stable across live commits.
     origin_revision: u64,
+    /// Last `session.history.remaining_items` advertised in `extend_offer`; `build_history_page`
+    /// strictly clamps streamed items to this ceiling so `streamed <= remaining_items` always holds.
+    advertised_remaining_items: usize,
     parts: Option<PendingChunks>,
     pending_request: Option<Value>,
     draft: Option<String>,
@@ -2051,6 +2059,7 @@ impl TaskMemorySession {
             backend: StorageBackend::OpenDiveSqlite,
             archive,
             origin_revision,
+            advertised_remaining_items: MAX_ADVERTISED_REMAINING_ITEMS,
             parts: None,
             pending_request: None,
             draft: None,
@@ -2137,6 +2146,7 @@ impl TaskMemorySession {
             },
             archive,
             origin_revision,
+            advertised_remaining_items: MAX_ADVERTISED_REMAINING_ITEMS,
             parts: None,
             pending_request: None,
             draft: None,
@@ -2178,6 +2188,10 @@ impl TaskMemorySession {
 
     pub fn item_count(&self) -> usize {
         self.archive.item_count
+    }
+
+    pub fn advertised_remaining_items(&self) -> usize {
+        self.advertised_remaining_items
     }
 
     /// Returns a map of `task_id -> created_unix_f64` for all tasks currently loaded in this
@@ -2398,7 +2412,10 @@ impl TaskMemorySession {
     /// `submission_id` to initial user messages, and defers reconnect prompts when `revision > 0`.
     pub fn extend_offer(&mut self, session: &mut Value) -> Result<(), String> {
         let resume = self.is_resuming();
-        let remaining = MAX_ITEMS.saturating_sub(self.archive.item_count);
+        let remaining = MAX_ITEMS
+            .saturating_sub(self.archive.item_count)
+            .min(MAX_ADVERTISED_REMAINING_ITEMS);
+        self.advertised_remaining_items = remaining;
         session["history"] = json!({
             "id": self.archive.id,
             "number": self.archive.number,
@@ -2816,7 +2833,12 @@ impl TaskMemorySession {
                 let mut total_items: usize = 0;
                 let mut total_raw: usize = 0;
                 let mut total_gz: usize = 0;
-                let max_rows = (MAX_STREAM_PAGES as i64).saturating_mul(PAGE_ITEMS as i64);
+                // Strictly enforce `streamed_items <= advertised_remaining_items` so the server
+                // never rejects the stream with `protocol_error: Invalid session stream.` at EOF.
+                let stream_item_cap = (MAX_STREAM_PAGES as usize)
+                    .saturating_mul(PAGE_ITEMS)
+                    .min(self.advertised_remaining_items);
+                let max_rows = stream_item_cap as i64;
                 let start_offset = (page as i64).saturating_mul(PAGE_ITEMS as i64);
 
                 let flush_page = |cur_page: u64,
@@ -2986,11 +3008,12 @@ impl TaskMemorySession {
                 logx::info(
                     "MEM",
                     &format!(
-                        "history stream rev={} start_page={} pages={} items={} raw={}B gzip={}B frames={} (incl. EOF)",
+                        "history stream rev={} start_page={} pages={} items={} cap={} raw={}B gzip={}B frames={} (incl. EOF)",
                         rev,
                         page,
                         pages_sent,
                         total_items,
+                        stream_item_cap,
                         total_raw,
                         total_gz,
                         out.len()
@@ -3472,7 +3495,18 @@ fn open_existing_official_v4(
 
     let origin_max_rowid =
         query_single_i64(&conn, "SELECT COALESCE(MAX(rowid), 0) FROM history_items")?;
-    let item_count = query_single_i64(&conn, "SELECT COUNT(*) FROM history_items")?.max(0) as usize;
+    let now = now_unix_secs() as f64;
+    let item_count = {
+        let mut st = conn.prepare(
+            "SELECT COUNT(*) FROM history_items WHERE expires_at <= 0.0 OR expires_at > ?1",
+        )?;
+        st.bind_f64(1, now)?;
+        if st.step()? == StepResult::Row {
+            st.col_i64(0).max(0) as usize
+        } else {
+            0
+        }
+    };
 
     let archive = ArchiveState {
         version: 1,
@@ -5116,7 +5150,10 @@ mod tests {
         sess.extend_offer(&mut offer).unwrap();
         assert_eq!(offer["history"]["resume"], false);
         assert_eq!(offer["history"]["number"], 1);
-        assert_eq!(offer["history"]["remaining_items"], MAX_ITEMS);
+        assert_eq!(
+            offer["history"]["remaining_items"],
+            MAX_ADVERTISED_REMAINING_ITEMS
+        );
         assert_eq!(offer["state_snapshot"]["revision"], 0);
         assert!(offer["input"][0]["submission_id"].is_string());
 
@@ -5619,7 +5656,10 @@ mod tests {
         let mut offer = json!({});
         sess2.extend_offer(&mut offer).unwrap();
         assert_eq!(offer["state_snapshot"]["tasks"].as_array().unwrap().len(), 1000);
-        assert_eq!(offer["history"]["remaining_items"], MAX_ITEMS - 2500);
+        assert_eq!(
+            offer["history"]["remaining_items"],
+            MAX_ADVERTISED_REMAINING_ITEMS
+        );
 
         let p0 = sess2.handle_event(&history_req(25, 0, "gzip-binary-v1")).unwrap();
         let (pages, eof_page) = unpack_binary_stream(&p0.outbound, 25, 0);
@@ -6473,5 +6513,111 @@ mod tests {
         drop(sess_a2);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn large_archive_over_245k_items_advertises_safe_remaining_items() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "over_245k").unwrap();
+        let now = now_unix_secs() as f64;
+        // Commit 450 real items then simulate a 245,184-item shared archive (the exact cliff
+        // where old `MAX_ITEMS=250_000` advertised `remaining_items=4_816 < 5_000` streamed).
+        let items: Vec<Value> = (1..=450)
+            .map(|i| {
+                json!({
+                    "id": format!("item_{:05}", i),
+                    "created": now - (500.0 - i as f64),
+                    "expires_at": now + 86400.0,
+                    "ciphertext": format!("enc_{}", i),
+                })
+            })
+            .collect();
+        sess.handle_event(&json!({
+            "type": "memory.update",
+            "update": {
+                "update_id": "u_245k_1",
+                "base_revision": 0,
+                "upsert_items": items,
+            }
+        }))
+        .unwrap();
+        sess.archive.item_count = 245_184;
+
+        let mut offer = json!({});
+        sess.extend_offer(&mut offer).unwrap();
+        let advertised = offer["history"]["remaining_items"].as_u64().unwrap() as usize;
+        assert_eq!(advertised, MAX_ADVERTISED_REMAINING_ITEMS);
+        assert_eq!(sess.advertised_remaining_items(), MAX_ADVERTISED_REMAINING_ITEMS);
+        assert!(advertised >= (MAX_STREAM_PAGES as usize) * PAGE_ITEMS);
+
+        let res = sess
+            .handle_event(&history_req(1, 0, "gzip-binary-v1"))
+            .unwrap();
+        let (pages, eof_page) = unpack_binary_stream(&res.outbound, 1, 0);
+        let streamed: usize = pages.iter().map(|p| p.len()).sum();
+        assert_eq!(streamed, 450);
+        assert_eq!(eof_page, 3);
+        assert!(streamed <= advertised);
+
+        drop(sess);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_stream_strictly_clamps_to_advertised_remaining_items() {
+        let dir = temp_dir();
+        let mut sess = TaskMemorySession::open(&dir, "clamp_remaining").unwrap();
+        let now = now_unix_secs() as f64;
+        let items: Vec<Value> = (1..=500)
+            .map(|i| {
+                json!({
+                    "id": format!("item_{:05}", i),
+                    "created": now - (600.0 - i as f64),
+                    "expires_at": now + 86400.0,
+                    "ciphertext": format!("enc_{}", i),
+                })
+            })
+            .collect();
+        sess.handle_event(&json!({
+            "type": "memory.update",
+            "update": {
+                "update_id": "u_clamp_1",
+                "base_revision": 0,
+                "upsert_items": items,
+            }
+        }))
+        .unwrap();
+
+        // Force archive near MAX_ITEMS so only 350 remaining_items can be advertised.
+        sess.archive.item_count = MAX_ITEMS - 350;
+        let mut offer = json!({});
+        sess.extend_offer(&mut offer).unwrap();
+        assert_eq!(offer["history"]["remaining_items"], 350);
+
+        let res = sess
+            .handle_event(&history_req(1, 0, "gzip-binary-v1"))
+            .unwrap();
+        let (pages, eof_page) = unpack_binary_stream(&res.outbound, 1, 0);
+        let streamed: usize = pages.iter().map(|p| p.len()).sum();
+        assert_eq!(streamed, 350);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].len(), 200);
+        assert_eq!(pages[1].len(), 150);
+        assert_eq!(eof_page, 2);
+
+        // Even at 0 remaining_items, stream must emit clean 0-item EOF (never exceed 0).
+        sess.archive.item_count = MAX_ITEMS;
+        let mut offer0 = json!({});
+        sess.extend_offer(&mut offer0).unwrap();
+        assert_eq!(offer0["history"]["remaining_items"], 0);
+        let res0 = sess
+            .handle_event(&history_req(1, 0, "gzip-binary-v1"))
+            .unwrap();
+        let (pages0, eof0) = unpack_binary_stream(&res0.outbound, 1, 0);
+        assert!(pages0.is_empty());
+        assert_eq!(eof0, 0);
+
+        drop(sess);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
